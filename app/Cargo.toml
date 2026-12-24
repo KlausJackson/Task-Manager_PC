@@ -1,0 +1,19 @@
+[package]
+name = "task-manager"
+version = "1.0.0"
+edition = "2021"
+description = "Notes, tasks and reminders for Windows"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+task-core = { path = "../core" }
+tauri = { version = "2", features = ["tray-icon", "image-png", "custom-protocol"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tauri-winrt-notification = "0.7"
+serde = { version = "1", features = ["derive"] }
+winreg = "0.55"

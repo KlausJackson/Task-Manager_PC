@@ -1,0 +1,12 @@
+[package]
+name = "task-core"
+version = "1.0.0"
+edition = "2021"
+description = "Notes, tags, reminders and storage. Knows nothing about windows or the UI."
+
+[dependencies]
+rusqlite = { version = "0.40", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+
