@@ -1,0 +1,99 @@
+{
+  "name": "Sakura",
+  "mode": "light",
+  "font": ["Cambria", "Noto Serif", "Georgia"],
+  "window": {
+    "material": "solid"
+  },
+  "sizes": {
+    "radius": 18
+  },
+  "colors": {
+    "bg": "#fff4f5",
+    "raised": "#fffafaf8",
+    "hover": "#f9d5deee",
+    "line": "#b8506a2e",
+    "text": "#3f1d27",
+    "dim": "#7d5560",
+    "accent": "#cb4569",
+    "accent-text": "#b02a51",
+    "on-accent": "#ffffff",
+    "danger": "#b3261e",
+    "panel": "#fff6f7c8",
+    "window": { "angle": 180, "stops": ["#fdf1ee", "#fde6eb", "#f8d3de"]
+    }
+  },
+  "effects": {
+    "let": {
+      "cone": "356 * max(0, 1 - abs(p - 0.36) * w / 520) ^ 1.35"
+    },
+    "places": {
+      "window": [
+        {
+          "layers": [
+            {
+              "note": "The sun",
+              "draw": "dots",
+              "count": 1,
+              "x": 0.36,
+              "y": "1 - 330 / h",
+              "size": 150,
+              "alpha": 0.5,
+              "color": "#f48a93"
+            },
+            {
+              "note": "Mount Fuji",
+              "draw": "area",
+              "y": "1 - cone / h",
+              "to": 1,
+              "fade": 0.25,
+              "alpha": "cone > 0",
+              "color": "#d9a3bd"
+            },
+            {
+              "note": "Its snow",
+              "draw": "area",
+              "y": "1 - cone / h",
+              "to": "1 - min(cone, 272 + 16 * noise(p * w / 13, 2)) / h",
+              "fade": 0.9,
+              "alpha": "cone > 272",
+              "color": "#fffafa"
+            },
+            {
+              "note": "A cherry branch",
+              "draw": "line",
+              "count": 30,
+              "x": "(w + 12 - 470 * p) / w",
+              "y": "(-6 + 150 * p ^ 1.4 + 9 * noise(p * 6, 3)) / h",
+              "width": "9 - 7 * p",
+              "alpha": 0.8,
+              "color": "#7a4a45"
+            },
+            {
+              "note": "Its twigs",
+              "draw": "dots",
+              "count": 30,
+              "x": "(w + 12 - 470 * (0.12 + 0.88 * (i + 0.5) / 30)) / w",
+              "y": "(-6 + 150 * (0.12 + 0.88 * (i + 0.5) / 30) ^ 1.4 + 9 * noise((0.12 + 0.88 * (i + 0.5) / 30) * 6, 3)) / h",
+              "x2": "((w + 12 - 470 * (0.12 + 0.88 * (i + 0.5) / 30)) + 44 * (rand(i, 1) - 0.5)) / w",
+              "y2": "((-6 + 150 * (0.12 + 0.88 * (i + 0.5) / 30) ^ 1.4 + 9 * noise((0.12 + 0.88 * (i + 0.5) / 30) * 6, 3)) + 60 * (rand(i, 2) - 0.35)) / h",
+              "size": 2,
+              "alpha": 0.7,
+              "color": "#7a4a45"
+            },
+            {
+              "note": "Its blossoms",
+              "draw": "dots",
+              "count": 180,
+              "x": "(((w + 12 - 470 * (0.12 + 0.88 * (floor(i / 6) + 0.5) / 30)) + 44 * (rand(floor(i / 6), 1) - 0.5)) + (i % 6 < 5) * 6 * cos(i % 6 * tau / 5 + floor(i / 6))) / w",
+              "y": "(((-6 + 150 * (0.12 + 0.88 * (floor(i / 6) + 0.5) / 30) ^ 1.4 + 9 * noise((0.12 + 0.88 * (floor(i / 6) + 0.5) / 30) * 6, 3)) + 60 * (rand(floor(i / 6), 2) - 0.35)) + (i % 6 < 5) * 6 * sin(i % 6 * tau / 5 + floor(i / 6))) / h",
+              "size": "i % 6 < 5 ? 8 : 4",
+              "color": ["#fbc6d5", "#f7a8bf", "#e0607f"],
+              "shade": "i % 6 < 5 ? 0.6 * rand(floor(i / 6), 5) : 1"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

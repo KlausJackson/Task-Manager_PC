@@ -2,11 +2,8 @@
 
 use std::path::Path;
 
-use tauri::AppHandle;
 use tauri_winrt_notification::{Sound, Toast};
 use winreg::{enums::HKEY_CURRENT_USER, RegKey};
-
-use crate::shell::{self, Request};
 
 const APP_ID: &str = "KlausJackson.TaskManager";
 
@@ -20,15 +17,12 @@ pub fn register(folder: &Path) -> std::io::Result<()> {
     key.set_value("IconUri", &icon.as_os_str())
 }
 
-/// `request` is what opens when the toast is clicked.
-pub fn show(app: &AppHandle, title: &str, body: &str, request: Request) {
-    let app = app.clone();
+/// `on_click` runs on another thread.
+pub fn show(title: &str, body: &str, on_click: impl Fn() + Send + 'static) {
     let toast = Toast::new(APP_ID).title(title).text1(body).sound(Some(Sound::Reminder)).on_activated(move |_| {
-        shell::open(&app, Some(request.clone()));
+        on_click();
         Ok(())
     });
     // Can fail when notifications are turned off in Windows. The bell in the app still shows it.
-    if let Err(error) = toast.show() {
-        eprintln!("toast failed: {error}");
-    }
+    let _ = toast.show();
 }

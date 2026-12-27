@@ -7,14 +7,15 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
 use crate::{
-    fail, Attachment, Block, Millis, Note, NoteInput, Notification, NotificationKind, Priority, Query, Result,
+    fail, Attachment, Block, Group, Millis, Note, NoteInput, Notification, NotificationKind, Priority, Query, Result,
     SortField, Tag,
 };
 
 const MAX_TITLE: usize = 500;
-const MAX_BLOCKS: usize = 1000;
-const MAX_BLOCK_TEXT: usize = 20_000;
+const MAX_BLOCKS: usize = 10_000;
+const MAX_BLOCK_TEXT: usize = 1_000_000;
 const MAX_TAG_NAME: usize = 50;
+const MAX_GROUP_NAME: usize = 100;
 
 /// Each entry brings the database one version further. Never edit one that was released, add a new one.
 const MIGRATIONS: &[&str] = &["
@@ -61,6 +62,21 @@ CREATE TABLE notifications (
     created_at INTEGER NOT NULL
 );
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+", "
+CREATE TABLE groups (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    edited_at  INTEGER NOT NULL
+);
+ALTER TABLE notes ADD COLUMN group_id TEXT REFERENCES groups(id) ON DELETE SET NULL;
+CREATE INDEX notes_by_group ON notes(group_id);
+CREATE TABLE group_tags (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    tag_id   TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (group_id, tag_id)
+);
+CREATE INDEX group_tags_by_tag ON group_tags(tag_id);
 "];
 
 /// The database, plus a folder with one subfolder of attached files per note.
@@ -68,6 +84,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 /// Methods take the current time as `now`, which keeps them testable.
 pub struct Store {
     conn: Connection,
+    folder: PathBuf,
     files: PathBuf,
 }
 
@@ -89,7 +106,7 @@ impl Store {
             tx.pragma_update(None, "user_version", index as i64 + 1)?;
             tx.commit()?;
         }
-        Ok(Self { conn, files })
+        Ok(Self { conn, folder: folder.into(), files })
     }
 
     // ---------------------------------------------------------------- notes
@@ -108,13 +125,20 @@ impl Store {
         }
 
         let tx = self.conn.transaction()?;
+        let group_id = match input.group_id.as_deref() {
+            Some(gid) => tx
+                .query_row("SELECT id FROM groups WHERE id = ?1", [gid], |row| row.get::<_, String>(0))
+                .optional()?,
+            None => None,
+        };
         // A date that really changed must be able to notify again.
         tx.execute(
-            "INSERT INTO notes (id, title, body, is_pinned, priority, deadline, reminder, created_at, edited_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+            "INSERT INTO notes (id, title, body, is_pinned, priority, deadline, reminder, group_id, created_at, edited_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
              ON CONFLICT (id) DO UPDATE SET
                 title = excluded.title, body = excluded.body, is_pinned = excluded.is_pinned,
                 priority = excluded.priority, deadline = excluded.deadline, reminder = excluded.reminder,
+                group_id = excluded.group_id,
                 deadline_notified = deadline_notified AND deadline IS excluded.deadline,
                 reminder_notified = reminder_notified AND reminder IS excluded.reminder,
                 edited_at = excluded.edited_at",
@@ -126,6 +150,7 @@ impl Store {
                 input.priority as i64,
                 input.deadline,
                 input.reminder,
+                group_id,
                 now
             ],
         )?;
@@ -155,6 +180,15 @@ impl Store {
         let mut notes = self.load_notes("n.is_deleted = 0", [])?;
         notes.retain(|note| {
             (query.tag_ids.is_empty() || note.tag_ids.iter().any(|id| query.tag_ids.contains(id)))
+                && query.group_id.as_ref().is_none_or(|gid| note.group_id.as_ref() == Some(gid))
+                && (!query.ungrouped_only || note.group_id.is_none())
+                && query.priority.is_none_or(|p| note.priority == p)
+                && (!query.deadline_none || note.deadline.is_none())
+                && ((query.deadline_from.is_none() && query.deadline_to.is_none())
+                    || note.deadline.is_some_and(|d| {
+                        query.deadline_from.is_none_or(|from| d >= from)
+                            && query.deadline_to.is_none_or(|to| d < to)
+                    }))
                 && (keywords.is_empty()
                     || note.title.to_lowercase().contains(&keywords)
                     || note.body.iter().any(|block| block.text.to_lowercase().contains(&keywords)))
@@ -220,7 +254,7 @@ impl Store {
         })?;
 
         let mut statement = self.conn.prepare(&format!(
-            "SELECT id, title, body, is_pinned, priority, deadline, reminder, is_deleted, created_at, edited_at
+            "SELECT id, title, body, is_pinned, priority, deadline, reminder, is_deleted, created_at, edited_at, group_id
              FROM notes n WHERE {condition}"
         ))?;
         let mut rows = statement.query(values)?;
@@ -237,6 +271,7 @@ impl Store {
                 is_deleted: row.get(7)?,
                 created_at: row.get(8)?,
                 edited_at: row.get(9)?,
+                group_id: row.get(10)?,
                 tag_ids: tags.remove(&id).unwrap_or_default(),
                 attachments: files.remove(&id).unwrap_or_default(),
                 id,
@@ -267,6 +302,7 @@ impl Store {
             "SELECT t.id, t.name, t.color,
                 (SELECT count(*) FROM note_tags nt JOIN notes n ON n.id = nt.note_id
                  WHERE nt.tag_id = t.id AND n.is_deleted = 0)
+                + (SELECT count(*) FROM group_tags gt WHERE gt.tag_id = t.id)
              FROM tags t",
         )?;
         let rows = statement.query_map([], |row| {
@@ -312,11 +348,159 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_note_tags(&mut self, note_id: &str, tag_ids: Vec<String>) -> Result<()> {
+        self.note(note_id)?;
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM note_tags WHERE note_id = ?1", [note_id])?;
+        for tag_id in &tag_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO note_tags (note_id, tag_id) SELECT ?1, id FROM tags WHERE id = ?2",
+                [note_id, tag_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn toggle_tag_note(&self, tag_id: &str, note_id: &str, active: bool) -> Result<()> {
+        if active {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO note_tags (note_id, tag_id)
+                 SELECT n.id, t.id FROM notes n, tags t WHERE n.id = ?1 AND t.id = ?2",
+                [note_id, tag_id],
+            )?;
+        } else {
+            self.conn.execute("DELETE FROM note_tags WHERE note_id = ?1 AND tag_id = ?2", [note_id, tag_id])?;
+        }
+        Ok(())
+    }
+
+    pub fn toggle_tag_group(&self, tag_id: &str, group_id: &str, active: bool) -> Result<()> {
+        if active {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO group_tags (group_id, tag_id)
+                 SELECT g.id, t.id FROM groups g, tags t WHERE g.id = ?1 AND t.id = ?2",
+                [group_id, tag_id],
+            )?;
+        } else {
+            self.conn.execute("DELETE FROM group_tags WHERE group_id = ?1 AND tag_id = ?2", [group_id, tag_id])?;
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- groups
+
+    pub fn groups(&self) -> Result<Vec<Group>> {
+        let mut tags = self.grouped("SELECT group_id, tag_id FROM group_tags ORDER BY rowid", |row| row.get(1))?;
+        let mut statement = self.conn.prepare(
+            "SELECT g.id, g.name, g.created_at, g.edited_at,
+                (SELECT count(*) FROM notes n WHERE n.group_id = g.id AND n.is_deleted = 0)
+             FROM groups g
+             ORDER BY g.edited_at DESC, g.id ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let id: String = row.get(0)?;
+            Ok(Group {
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+                edited_at: row.get(3)?,
+                note_count: row.get(4)?,
+                tag_ids: tags.remove(&id).unwrap_or_default(),
+                id,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The last edited notes of every group, as a line of text each, by the id of the group.
+    pub fn group_previews(&self, per_group: usize) -> Result<HashMap<String, Vec<String>>> {
+        let mut notes = self.load_notes("n.is_deleted = 0 AND n.group_id IS NOT NULL", [])?;
+        notes.sort_by_key(|note| Reverse(note.edited_at));
+        let mut previews: HashMap<String, Vec<String>> = HashMap::new();
+        for note in notes {
+            let lines = previews.entry(note.group_id.unwrap_or_default()).or_default();
+            if lines.len() < per_group {
+                let text = note.body.iter().flat_map(|block| block.text.lines()).find(|line| !line.trim().is_empty());
+                let line = if note.title.is_empty() { text.unwrap_or("Untitled").trim().into() } else { note.title };
+                lines.push(line);
+            }
+        }
+        Ok(previews)
+    }
+
+    pub fn group(&self, id: &str) -> Result<Group> {
+        self.groups()?.into_iter().find(|g| g.id == id).ok_or_else(|| crate::Error("This group no longer exists.".into()))
+    }
+
+    pub fn save_group(&mut self, id: Option<String>, name: &str, tag_ids: Vec<String>, now: Millis) -> Result<Group> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > MAX_GROUP_NAME {
+            return fail(format!("A group name needs 1 to {MAX_GROUP_NAME} characters."));
+        }
+        let tx = self.conn.transaction()?;
+        let group_id = match id {
+            Some(id) => {
+                if tx.execute("UPDATE groups SET name = ?2, edited_at = ?3 WHERE id = ?1", params![id, name, now])? == 0 {
+                    return fail("This group no longer exists.");
+                }
+                id
+            }
+            None => {
+                let id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO groups (id, name, created_at, edited_at) VALUES (?1, ?2, ?3, ?3)",
+                    params![id, name, now],
+                )?;
+                id
+            }
+        };
+        tx.execute("DELETE FROM group_tags WHERE group_id = ?1", [&group_id])?;
+        for tag_id in &tag_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_tags (group_id, tag_id) SELECT ?1, id FROM tags WHERE id = ?2",
+                [&group_id, tag_id],
+            )?;
+        }
+        tx.commit()?;
+        self.group(&group_id)
+    }
+
+    pub fn delete_group(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM groups WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn set_note_group(&self, note_id: &str, group_id: Option<&str>, now: Millis) -> Result<()> {
+        if let Some(gid) = group_id {
+            self.group(gid)?;
+        }
+        self.update_note("group_id = ?2, edited_at = ?3", params![note_id, group_id, now])
+    }
+
+    pub fn set_group_tags(&mut self, group_id: &str, tag_ids: Vec<String>) -> Result<()> {
+        self.group(group_id)?;
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM group_tags WHERE group_id = ?1", [group_id])?;
+        for tag_id in &tag_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_tags (group_id, tag_id) SELECT ?1, id FROM tags WHERE id = ?2",
+                [group_id, tag_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     // ---------------------------------------------------------- attachments
 
     /// Where to copy a new file of a note. Call `add_attachment` once it is there.
     ///
     /// Two steps, so that the store is not locked while a large file is being copied.
+    /// Where all data is.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
     pub fn new_attachment_path(&self, note_id: &str, name: &str) -> Result<PathBuf> {
         self.note(note_id)?;
         check_id(note_id)?;
@@ -358,6 +542,20 @@ impl Store {
     }
 
     // -------------------------------------------------------- notifications
+
+    /// When `claim_due` will find something next. Lets the app sleep until then.
+    pub fn next_due(&self) -> Result<Option<Millis>> {
+        let sql = "SELECT min(due) FROM (
+                SELECT reminder AS due FROM notes WHERE reminder_notified = 0 AND is_deleted = 0
+                UNION ALL
+                SELECT deadline FROM notes WHERE deadline_notified = 0 AND is_deleted = 0)";
+        Ok(self.conn.query_row(sql, [], |row| row.get(0))?)
+    }
+
+    /// Gives back memory that only makes later queries faster.
+    pub fn release_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory");
+    }
 
     /// Turns every reminder and deadline that is due into a notification, exactly once.
     ///

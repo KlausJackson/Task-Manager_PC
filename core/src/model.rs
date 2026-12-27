@@ -56,6 +56,7 @@ pub struct Note {
     pub is_deleted: bool,
     pub created_at: Millis,
     pub edited_at: Millis,
+    pub group_id: Option<String>,
     pub tag_ids: Vec<String>,
     pub attachments: Vec<Attachment>,
 }
@@ -71,6 +72,7 @@ pub struct NoteInput {
     pub priority: Priority,
     pub deadline: Option<Millis>,
     pub reminder: Option<Millis>,
+    pub group_id: Option<String>,
     pub tag_ids: Vec<String>,
 }
 
@@ -87,7 +89,19 @@ pub struct Tag {
     pub id: String,
     pub name: String,
     pub color: String,
-    /// Notes with this tag that are not in the trash.
+    /// Notes (not in trash) and groups with this tag.
+    pub note_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    pub created_at: Millis,
+    pub edited_at: Millis,
+    pub tag_ids: Vec<String>,
+    /// Notes in this group that are not in the trash.
     pub note_count: i64,
 }
 
@@ -109,6 +123,17 @@ pub struct Query {
     pub keywords: String,
     /// The note has at least one of these tags. Empty means any note.
     pub tag_ids: Vec<String>,
+    /// Only notes in this group.
+    pub group_id: Option<String>,
+    /// Only notes not in any group.
+    pub ungrouped_only: bool,
+    /// Only notes with this priority.
+    pub priority: Option<Priority>,
+    /// Only notes with a deadline in [deadline_from, deadline_to).
+    pub deadline_from: Option<Millis>,
+    pub deadline_to: Option<Millis>,
+    /// Only notes with no deadline.
+    pub deadline_none: bool,
     pub sort_by: SortField,
     pub ascending: bool,
 }

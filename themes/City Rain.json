@@ -1,0 +1,84 @@
+{
+  "name": "City Rain",
+  "mode": "dark",
+  "window": {
+    "material": "solid"
+  },
+  "sizes": {
+    "radius": 10
+  },
+  "colors": {
+    "bg": "#0d131d",
+    "raised": "#18212ff8",
+    "hover": "#cfe0ff1c",
+    "line": "#cfe0ff24",
+    "text": "#f1f4fa",
+    "dim": "#a3b0c4",
+    "accent": "#ffc46b",
+    "accent-text": "#ffd08a",
+    "on-accent": "#1f1300",
+    "danger": "#ff7f8f",
+    "panel": "#0b111bb8",
+    "window": { "angle": 180, "stops": ["#131c2cf0", "#1d2a3ff0", "#33344af0"]
+    }
+  },
+  "effects": {
+    "let": {
+      "plot": "max(56, w / 32)"
+    },
+    "places": {
+      "window": [
+        {
+          "layers": [
+            {
+              "note": "Street lights, out of focus",
+              "draw": "dots",
+              "count": 26,
+              "x": "rand(i, 11)",
+              "y": "0.35 + 0.5 * rand(i, 12)",
+              "size": "26 + 60 * rand(i, 13)",
+              "alpha": "0.05 + 0.1 * rand(i, 14)",
+              "color": ["#ffc46b", "#ff6f91", "#5fd4d0", "#ffc46b"],
+              "shade": "rand(i, 15)"
+            },
+            {
+              "note": "The city",
+              "draw": "bars",
+              "count": "ceil(w / plot)",
+              "x": "i * plot / w",
+              "y": "1 - (118 + 210 * rand(i, 1) ^ 1.4) / h",
+              "width": "(plot - 3) / w",
+              "height": 1,
+              "alpha": 0.85,
+              "color": "#0a0f18"
+            },
+            {
+              "note": "Lit windows",
+              "draw": "bars",
+              "count": 420,
+              "x": "(floor(rand(i, 21) * w / plot) * plot + 6 + 9 * floor(rand(i, 22) * (plot - 14) / 9)) / w",
+              "y": "1 - (8 + 13 * floor(rand(i, 23) * 9)) / h",
+              "width": "4 / w",
+              "height": "6 / h",
+              "alpha": "0.25 + 0.5 * rand(i, 24)",
+              "color": ["#ffc46b", "#ffe2ad", "#ff9d5c"],
+              "shade": "rand(i, 25)"
+            },
+            {
+              "note": "Rain",
+              "draw": "dots",
+              "count": 150,
+              "x": "rand(i, 31)",
+              "y": "rand(i, 32)",
+              "x2": "rand(i, 31) - 5 / w",
+              "y2": "rand(i, 32) + (14 + 26 * rand(i, 33)) / h",
+              "size": 1.2,
+              "alpha": "0.08 + 0.14 * rand(i, 34)",
+              "color": "#cfe0ff"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

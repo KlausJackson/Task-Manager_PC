@@ -2,5 +2,14 @@
 resolver = "2"
 members = ["core", "app"]
 
+# Small and fast rather than quick to compile.
 [profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = true
+
+# Text layout and drawing are too slow without optimization, also in tests.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

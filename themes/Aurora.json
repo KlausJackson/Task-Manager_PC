@@ -1,0 +1,94 @@
+{
+  "name": "Aurora",
+  "window": {
+    "material": "mica-alt"
+  },
+  "sizes": {
+    "radius": 12
+  },
+  "colors": {
+    "light": {
+      "bg": "#eef5f4",
+      "raised": "#ffffff",
+      "hover": "#0f4a4a18",
+      "line": "#0f4a4a26",
+      "text": "#0f2326",
+      "dim": "#46605f",
+      "accent": "#0fa58c",
+      "accent-text": "#00705e",
+      "on-accent": "#ffffff",
+      "danger": "#b3261e",
+      "panel": "#ffffffa8",
+      "window": { "angle": 180, "stops": ["#d9ecfbe0", "#e4f7efe0", "#f3ecfae0"]
+      }
+    },
+    "dark": {
+      "bg": "#060d18",
+      "raised": "#0f1c2af8",
+      "hover": "#d6fff01c",
+      "line": "#bff5e626",
+      "text": "#ecfaf6",
+      "dim": "#a3c0c0",
+      "accent": "#3fe0b0",
+      "accent-text": "#74f2cc",
+      "on-accent": "#03110f",
+      "danger": "#ff8a93",
+      "panel": "#04101ab8",
+      "window": { "angle": 180, "stops": ["#050a1ae8", "#0a1c33e0", "#0d3038e0"]
+      }
+    }
+  },
+  "effects": {
+    "places": {
+      "window": [
+        {
+          "layers": [
+            {
+              "note": "Stars",
+              "draw": "dots",
+              "count": 170,
+              "x": "rand(i, 1)",
+              "y": "0.7 * rand(i, 2)",
+              "size": "0.8 + 1.4 * rand(i, 3) ^ 4",
+              "alpha": "0.15 + 0.6 * rand(i, 4) ^ 2",
+              "color": "#ffffff"
+            },
+            {
+              "note": "Northern lights",
+              "draw": "area",
+              "y": "0.52 + 0.12 * noise(p * 3, 8)",
+              "to": "0.1 + 0.09 * noise(p * 3, 5)",
+              "fade": 0,
+              "alpha": "0.34 * (0.55 + 0.45 * noise(p * 27, 12))",
+              "color": ["#3fe0b0", "#4fb8ff"]
+            },
+            {
+              "note": "Northern lights",
+              "draw": "area",
+              "y": "0.66 + 0.12 * noise(p * 4, 34)",
+              "to": "0.24 + 0.09 * noise(p * 4, 31)",
+              "fade": 0,
+              "alpha": "0.26 * (0.55 + 0.45 * noise(p * 36, 38))",
+              "color": ["#8a6bff", "#3fe0b0"]
+            },
+            {
+              "note": "Mountains",
+              "draw": "area",
+              "y": "1 - (150 + 60 * noise(p * 3, 11) + 15 * noise(p * 15, 13)) / h",
+              "to": 1,
+              "alpha": 0.35,
+              "color": "on-accent"
+            },
+            {
+              "draw": "area",
+              "y": "1 - (95 + 50 * noise(p * 5, 22) + 12.5 * noise(p * 25, 26)) / h",
+              "to": 1,
+              "alpha": 0.6,
+              "color": "on-accent"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

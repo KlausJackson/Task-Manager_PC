@@ -1,19 +1,31 @@
 [package]
 name = "task-manager"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 description = "Notes, tasks and reminders for Windows"
 
 [build-dependencies]
-tauri-build = "2"
+winresource = "0.1"
 
 [dependencies]
 task-core = { path = "../core" }
-tauri = { version = "2", features = ["tray-icon", "image-png", "custom-protocol"] }
-tauri-plugin-autostart = "2"
-tauri-plugin-dialog = "2"
-tauri-plugin-opener = "2"
-tauri-plugin-single-instance = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+egui = { version = "0.34", default-features = false }
+egui-winit = { version = "0.34", default-features = false, features = ["accesskit", "clipboard"] }
+accesskit_winit = "0.32"
+memmap2 = "0.9"
+serde_json = "1"
+rfd = { version = "0.18", default-features = false }
+softbuffer = { version = "0.4", default-features = false }
 tauri-winrt-notification = "0.7"
-serde = { version = "1", features = ["derive"] }
+tray-icon = { version = "0.27", default-features = false }
+uuid = { version = "1", features = ["v4"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 winreg = "0.55"
+
+[dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"]
+
+[dev-dependencies]
+png = "0.18"

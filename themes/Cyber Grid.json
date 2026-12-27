@@ -1,0 +1,77 @@
+{
+  "name": "Cyber Grid",
+  "mode": "dark",
+  "font": ["Cascadia Mono", "Roboto Mono", "Consolas", "Droid Sans Mono", "Menlo", "DejaVu Sans Mono"],
+  "window": {
+    "material": "solid"
+  },
+  "sizes": {
+    "radius": 1
+  },
+  "colors": {
+    "bg": "#0a0b0f",
+    "raised": "#10141af8",
+    "hover": "#00f5ff1c",
+    "line": "#00f5ff40",
+    "text": "#f2f6f7",
+    "dim": "#9aa9ad",
+    "accent": "#00f5ff",
+    "accent-text": "#00f5ff",
+    "on-accent": "#041012",
+    "danger": "#f0544a",
+    "window": "#0a0b0f",
+    "panel": "#0b0e12c8"
+  },
+  "effects": {
+    "places": {
+      "window": [
+        {
+          "layers": [
+            {
+              "note": "Green light in one corner, blue-green in the other",
+              "draw": "dots",
+              "count": 1,
+              "x": 0.03,
+              "y": 0,
+              "size": 0.01,
+              "glow": 460,
+              "alpha": 0.17,
+              "color": "#00ff9c"
+            },
+            {
+              "draw": "dots",
+              "count": 1,
+              "x": 0.75,
+              "y": 0,
+              "size": 0.01,
+              "glow": 500,
+              "alpha": 0.26,
+              "color": "#00b4d8"
+            },
+            {
+              "note": "The grid",
+              "draw": "bars",
+              "count": "ceil(w / 68)",
+              "x": "i * 68 / w",
+              "y": 0,
+              "width": "1 / w",
+              "height": 1,
+              "alpha": 0.085,
+              "color": "#00f5d4"
+            },
+            {
+              "draw": "bars",
+              "count": "ceil(h / 68)",
+              "x": 0,
+              "y": "i * 68 / h",
+              "width": 1,
+              "height": "1 / h",
+              "alpha": 0.085,
+              "color": "#00f5d4"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

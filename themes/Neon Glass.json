@@ -1,0 +1,84 @@
+{
+  "name": "Neon Glass",
+  "mode": "dark",
+  "window": {
+    "material": "clear"
+  },
+  "sizes": {
+    "radius": 8
+  },
+  "colors": {
+    "bg": "#0b0818",
+    "raised": "#17122cf5",
+    "hover": "#ffffff1c",
+    "line": "#ffffff22",
+    "text": "#f3efff",
+    "dim": "#b3aacd",
+    "accent": "#00f0ff",
+    "accent-text": "#5cf5ff",
+    "on-accent": "#07131a",
+    "danger": "#ff6b8f",
+    "window": { "angle": 150, "stops": ["#1a0a3ad8", "#070f24b8", "#35083ad8"]
+    },
+    "panel": "#0d0a1e80"
+  },
+  "effects": {
+    "places": {
+      "window": [
+        {
+          "layers": [
+            {
+              "note": "Three waves of light",
+              "draw": "line",
+              "count": 90,
+              "x": "p * 1.1 - 0.05",
+              "y": "0.86 + 0.05 * sin(p * 7 + 1) + 0.02 * noise(p * 7, 1)",
+              "width": 2,
+              "glow": 26,
+              "alpha": 0.8,
+              "add": true,
+              "color": ["#00f0ff", "#ff2bd6"]
+            },
+            {
+              "note": "Three waves of light",
+              "draw": "line",
+              "count": 90,
+              "x": "p * 1.1 - 0.05",
+              "y": "0.9 + 0.05 * sin(p * 9 + 3) + 0.02 * noise(p * 7, 3)",
+              "width": 2,
+              "glow": 26,
+              "alpha": 0.6,
+              "add": true,
+              "color": ["#ff2bd6", "#7a5cff"]
+            },
+            {
+              "note": "Three waves of light",
+              "draw": "line",
+              "count": 90,
+              "x": "p * 1.1 - 0.05",
+              "y": "0.82 + 0.05 * sin(p * 5 + 5) + 0.02 * noise(p * 7, 5)",
+              "width": 2,
+              "glow": 26,
+              "alpha": 0.4,
+              "add": true,
+              "color": ["#7a5cff", "#00f0ff"]
+            },
+            {
+              "note": "Sparks",
+              "draw": "dots",
+              "count": 70,
+              "x": "rand(i, 1)",
+              "y": "0.6 + 0.38 * rand(i, 2)",
+              "size": "1 + 2 * rand(i, 3) ^ 3",
+              "glow": 6,
+              "alpha": "0.2 + 0.6 * rand(i, 4)",
+              "add": true,
+              "color": ["#00f0ff", "#ff2bd6"],
+              "shade": "rand(i, 5)"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

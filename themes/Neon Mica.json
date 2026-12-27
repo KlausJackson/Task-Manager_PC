@@ -1,0 +1,70 @@
+{
+  "name": "Neon Mica",
+  "mode": "dark",
+  "window": {
+    "material": "mica"
+  },
+  "sizes": {
+    "radius": 20
+  },
+  "colors": {
+    "bg": "#1d0e14",
+    "raised": "#2c161ff8",
+    "hover": "#ffd9b822",
+    "line": "#ffb38a2e",
+    "text": "#fff4ec",
+    "dim": "#dcb9ab",
+    "accent": "#ff8a3d",
+    "accent-text": "#ffb27a",
+    "on-accent": "#2a0f04",
+    "danger": "#ff6b81",
+    "window": { "angle": 180, "stops": ["#1a0c1cc8", "#3a1226b0", "#5a2018b8"]
+    },
+    "panel": "#24101a98"
+  },
+  "effects": {
+    "places": {
+      "window": [
+        {
+          "layers": [
+            {
+              "note": "The glow of the sun",
+              "draw": "dots",
+              "count": 1,
+              "x": 0.6,
+              "y": 1,
+              "size": 300,
+              "glow": 420,
+              "alpha": 0.5,
+              "color": "#ff8a3d"
+            },
+            {
+              "note": "Its rays",
+              "draw": "dots",
+              "count": 48,
+              "x": "0.6 - cos((i + 0.5) / n * pi) * 175 / w",
+              "y": "1 - sin((i + 0.5) / n * pi) * 175 / h",
+              "x2": "0.6 - cos((i + 0.5) / n * pi) * (190 + 60 * rand(i, 2)) / w",
+              "y2": "1 - sin((i + 0.5) / n * pi) * (190 + 60 * rand(i, 2)) / h",
+              "size": 3,
+              "glow": 8,
+              "alpha": 0.7,
+              "color": ["#ff4f9a", "#ffb27a", "#ff4f9a"]
+            },
+            {
+              "note": "The sun in stripes",
+              "draw": "bars",
+              "count": 9,
+              "x": "0.6 - sqrt(150 ^ 2 - (14 + 16 * i) ^ 2) / w",
+              "y": "1 - (18 + 16 * i) / h",
+              "width": "2 * sqrt(150 ^ 2 - (14 + 16 * i) ^ 2) / w",
+              "height": "(5 + i) / h",
+              "alpha": 0.9,
+              "color": ["#ff4f9a", "#ffb27a"]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

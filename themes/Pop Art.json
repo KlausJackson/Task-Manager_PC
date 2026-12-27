@@ -1,0 +1,58 @@
+{
+  "name": "Pop Art",
+  "mode": "light",
+  "font": ["Bahnschrift", "Arial Black", "Roboto Condensed"],
+  "window": {
+    "material": "solid"
+  },
+  "sizes": {
+    "radius": 3
+  },
+  "colors": {
+    "bg": "#fff7dc",
+    "raised": "#ffffff",
+    "hover": "#11111120",
+    "line": "#111111",
+    "text": "#111111",
+    "dim": "#4c4636",
+    "accent": "#e8173a",
+    "accent-text": "#c4001f",
+    "on-accent": "#ffffff",
+    "danger": "#c4001f",
+    "panel": "#ffffff",
+    "window": { "angle": 135, "stops": ["#ffe04a", "#ffd60a"]
+    }
+  },
+  "effects": {
+    "places": {
+      "window": [
+        {
+          "layers": [
+            {
+              "note": "Rays",
+              "draw": "dots",
+              "count": 26,
+              "x": "1 + 0.04 * cos(pi / 2 + (i + 0.5) / n * pi / 2)",
+              "y": "0.0",
+              "x2": "1 + 1.6 * cos(pi / 2 + (i + 0.5) / n * pi / 2)",
+              "y2": "1.6 * w / h * sin(pi / 2 + (i + 0.5) / n * pi / 2)",
+              "size": "w * 0.018",
+              "alpha": 0.55,
+              "color": "#fff3b0"
+            },
+            {
+              "note": "Printed dots in the corner",
+              "draw": "dots",
+              "count": 900,
+              "x": "(i % 45 * 16 + floor(i / 45) % 2 * 8) / w",
+              "y": "floor(i / 45) * 14 / h",
+              "size": "13 * max(0, 1 - sqrt((i % 45 * 16) ^ 2 + (floor(i / 45) * 14) ^ 2) / 430)",
+              "alpha": 0.55,
+              "color": "#ffae34"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

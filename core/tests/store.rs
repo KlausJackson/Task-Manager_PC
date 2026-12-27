@@ -220,3 +220,79 @@ fn settings_are_remembered() {
     f.store.set_setting("theme", "light").unwrap();
     assert_eq!(f.store.settings().unwrap()["theme"], "light");
 }
+
+#[test]
+fn groups_hold_notes_can_be_tagged_and_ungroup_on_delete() {
+    let mut f = Fixture::new();
+    let tag = f.store.save_tag(None, "Project", "#3F7CAC").unwrap();
+    let g = f.store.save_group(None, "  Alpha ", vec![tag.clone()], 1).unwrap();
+    assert_eq!(g.name, "Alpha");
+    assert_eq!(g.tag_ids, [tag.clone()]);
+
+    f.save("a", 2, |n| n.group_id = Some(g.id.clone()));
+    f.save("b", 3, |_| {});
+
+    assert_eq!(f.found(Query { group_id: Some(g.id.clone()), ..Default::default() }), ["a"]);
+    assert_eq!(f.found(Query { ungrouped_only: true, ..Default::default() }), ["b"]);
+    assert_eq!(f.store.group(&g.id).unwrap().note_count, 1);
+
+    // Moving b into the group and toggling a tag on b
+    f.store.set_note_group("b", Some(&g.id), 4).unwrap();
+    f.store.toggle_tag_note(&tag, "b", true).unwrap();
+    assert_eq!(f.store.group(&g.id).unwrap().note_count, 2);
+    // Tag count includes 1 note ("b") + 1 group ("Alpha") = 2
+    assert_eq!(f.store.tags().unwrap()[0].note_count, 2);
+
+    // Deleting the group leaves notes intact and ungrouped
+    f.store.delete_group(&g.id).unwrap();
+    assert!(f.store.groups().unwrap().is_empty());
+    assert_eq!(f.found(Query { ungrouped_only: true, ..Default::default() }), ["b", "a"]);
+}
+
+#[test]
+fn query_filters_by_priority_and_deadline() {
+    let mut f = Fixture::new();
+    f.save("high_due", 1, |n| {
+        n.priority = Priority::High;
+        n.deadline = Some(500);
+    });
+    f.save("low_none", 2, |n| n.priority = Priority::Low);
+
+    assert_eq!(f.found(Query { priority: Some(Priority::High), ..Default::default() }), ["high_due"]);
+    assert_eq!(f.found(Query { deadline_none: true, ..Default::default() }), ["low_none"]);
+    assert_eq!(
+        f.found(Query { deadline_from: Some(100), deadline_to: Some(600), ..Default::default() }),
+        ["high_due"]
+    );
+}
+
+#[test]
+fn the_next_due_date_is_known() {
+    let mut f = Fixture::new();
+    assert_eq!(f.store.next_due().unwrap(), None);
+    f.save("a", 1, |n| n.deadline = Some(300));
+    f.save("b", 1, |n| n.reminder = Some(200));
+    f.save("c", 1, |n| n.reminder = Some(100));
+    f.store.move_to_trash("c", 2).unwrap();
+    assert_eq!(f.store.next_due().unwrap(), Some(200));
+    f.store.claim_due(200).unwrap();
+    assert_eq!(f.store.next_due().unwrap(), Some(300));
+}
+
+#[test]
+fn groups_preview_their_last_notes() {
+    let mut f = Fixture::new();
+    let group = f.store.save_group(None, "Home", vec![], 1).unwrap().id;
+    for (now, id) in [(2, "old"), (3, "new"), (4, "newest")] {
+        f.save(id, now, |n| n.group_id = Some(group.clone()));
+    }
+    f.save("untitled", 5, |n| {
+        n.title.clear();
+        n.body = vec![task(" \nMilk")];
+        n.group_id = Some(group.clone());
+    });
+    f.save("elsewhere", 6, |_| {});
+    let previews = f.store.group_previews(3).unwrap();
+    assert_eq!(previews[&group], ["Milk", "newest", "new"]);
+    assert_eq!(previews.len(), 1);
+}

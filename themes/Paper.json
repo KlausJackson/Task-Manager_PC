@@ -1,0 +1,53 @@
+{
+  "name": "Paper",
+  "mode": "light",
+  "font": ["Georgia", "Cambria"],
+  "sizes": {
+    "radius": 4
+  },
+  "colors": {
+    "bg": "#f7f1e3",
+    "raised": "#fffaf0",
+    "hover": "#6b4a2414",
+    "line": "#6b4a2433",
+    "text": "#33291d",
+    "dim": "#75644f",
+    "accent": "#8a4b2a",
+    "accent-text": "#7a3f21",
+    "on-accent": "#fff8ea",
+    "danger": "#a8321f",
+    "panel": "#efe6d2",
+    "window": "#f7f1e3"
+  },
+  "effects": {
+    "places": {
+      "window": [
+        {
+          "layers": [
+            {
+              "note": "Ruled lines",
+              "draw": "bars",
+              "count": "ceil(h / 30)",
+              "x": 0,
+              "y": "(i * 30 + 29) / h",
+              "width": 1,
+              "height": "1 / h",
+              "alpha": 0.16,
+              "color": "#5b7ea8"
+            },
+            {
+              "note": "The margin",
+              "draw": "bars",
+              "x": "236 / w",
+              "y": 0,
+              "width": "1.5 / w",
+              "height": 1,
+              "alpha": 0.4,
+              "color": "#c4553f"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
