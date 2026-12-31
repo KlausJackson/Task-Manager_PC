@@ -1,17 +1,30 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
+
+use crate::{Drawing, Grid, MindMap};
 
 /// Milliseconds since 1970 (UTC), the same as `Date.now()` in the UI.
 pub type Millis = i64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BlockKind {
+    #[default]
     Text,
     Checklist,
+    /// `text` is a [`crate::Drawing`] as JSON, `checked` whether its large preview is open.
+    Drawing,
+    /// The same with a [`crate::MindMap`].
+    Mindmap,
+    /// `text` is the id of another note whose content is shown here.
+    Embed,
+    /// `text` is a [`crate::Grid`] as JSON.
+    Table,
 }
 
-/// One paragraph or one task inside a note.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One paragraph, task, drawing or mind map inside a note.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Block {
     #[serde(rename = "type")]
     pub kind: BlockKind,
@@ -19,6 +32,53 @@ pub struct Block {
     pub text: String,
     #[serde(default)]
     pub checked: bool,
+    /// What is in the columns behind a task. The first is how many of it are needed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<String>,
+}
+
+impl Block {
+    /// What somebody can read in it. Drawings and mind maps are stored as JSON, which nobody wants to find.
+    pub fn plain(&self) -> Cow<'_, str> {
+        match self.kind {
+            BlockKind::Checklist if self.cells.iter().any(|cell| !cell.is_empty()) => {
+                let cells: Vec<&str> = self.cells.iter().map(String::as_str).filter(|cell| !cell.is_empty()).collect();
+                Cow::Owned(format!("{} ({})", self.text, cells.join(", ")))
+            }
+            BlockKind::Text | BlockKind::Checklist => Cow::Borrowed(&self.text),
+            BlockKind::Table => Cow::Owned(self.table().map(|table| table.text()).unwrap_or_default()),
+            BlockKind::Drawing => Cow::Owned(serde_json::from_str(&self.text).map(|art: Drawing| art.text()).unwrap_or_default()),
+            BlockKind::Mindmap => Cow::Owned(serde_json::from_str(&self.text).map(|map: MindMap| map.text()).unwrap_or_default()),
+            BlockKind::Embed => Cow::Borrowed(""),
+        }
+    }
+
+    pub fn table(&self) -> Option<Grid> {
+        (self.kind == BlockKind::Table).then(|| serde_json::from_str(&self.text).ok()).flatten()
+    }
+
+    /// The way Markdown writes it, which [`crate::blocks`] reads again.
+    pub fn markdown(&self) -> Cow<'_, str> {
+        match self.kind {
+            BlockKind::Checklist => Cow::Owned(format!("- [{}] {}", if self.checked { "x" } else { " " }, self.text)),
+            BlockKind::Table => Cow::Owned(self.table().map(|table| table.to_markdown()).unwrap_or_default()),
+            _ => self.plain(),
+        }
+    }
+
+    /// How many of its check boxes are checked, and how many there are.
+    pub fn checks(&self) -> (usize, usize) {
+        match self.kind {
+            BlockKind::Checklist => (usize::from(self.checked), 1),
+            BlockKind::Table => self.table().map_or((0, 0), |table| table.checks()),
+            _ => (0, 0),
+        }
+    }
+
+    /// Text and tasks, whose words are kept as they are.
+    pub fn is_written(&self) -> bool {
+        matches!(self.kind, BlockKind::Text | BlockKind::Checklist)
+    }
 }
 
 /// Ordered, so that sorting by priority works.
@@ -59,6 +119,34 @@ pub struct Note {
     pub group_id: Option<String>,
     pub tag_ids: Vec<String>,
     pub attachments: Vec<Attachment>,
+}
+
+impl Note {
+    /// The words of all blocks.
+    pub fn plain(&self) -> String {
+        let mut all = String::new();
+        for block in &self.body {
+            if !all.is_empty() {
+                all.push('\n');
+            }
+            all.push_str(&block.plain());
+        }
+        all
+    }
+
+    /// `keywords` in lower case.
+    pub fn matches(&self, keywords: &str) -> bool {
+        self.title.to_lowercase().contains(keywords) || self.body.iter().any(|block| block.plain().to_lowercase().contains(keywords))
+    }
+
+    /// The title, or the first words of a note without one.
+    pub fn label(&self) -> String {
+        if !self.title.trim().is_empty() {
+            return self.title.clone();
+        }
+        let first = self.body.iter().flat_map(|block| block.plain().lines().map(|line| line.trim().to_owned()).collect::<Vec<_>>()).find(|line| !line.is_empty());
+        first.map_or("Untitled".into(), |line| line.chars().take(80).collect())
+    }
 }
 
 /// What the editor saves. The id is created by the UI, so saving twice updates the same note.

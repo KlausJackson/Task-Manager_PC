@@ -163,6 +163,11 @@ pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
 
+/// Every letter has the same width.
+pub fn code(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("code".into()))
+}
+
 pub fn symbols(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("symbols".into()))
 }
@@ -170,31 +175,59 @@ pub fn symbols(size: f32) -> FontId {
 /// Characters of the icon font that comes with Windows.
 pub mod icon {
     pub const ADD: &str = "\u{e710}";
+    pub const AI: &str = "\u{e945}";
+    pub const ARROW: &str = "\u{e72a}";
     pub const BACK: &str = "\u{e72b}";
+    pub const BOX: &str = "\u{e739}";
     pub const BELL: &str = "\u{ea8f}";
+    pub const CHART: &str = "\u{e9d2}";
     pub const CHECK: &str = "\u{e73e}";
     pub const CLIP: &str = "\u{e723}";
     pub const CLOCK: &str = "\u{e823}";
     pub const CLOSE: &str = "\u{e711}";
     pub const DOWN: &str = "\u{e74b}";
+    pub const DRAW: &str = "\u{ee56}";
     pub const EDIT: &str = "\u{e70f}";
     pub const FILTER: &str = "\u{e71c}";
+    pub const FIT: &str = "\u{e9a6}";
     pub const FLAG: &str = "\u{e7c1}";
     pub const FOLDER: &str = "\u{e8b7}";
+    pub const GRAPH: &str = "\u{f003}";
+    pub const GRID: &str = "\u{f0e2}";
+    pub const INFO: &str = "\u{e946}";
     pub const LEFT: &str = "\u{e76b}";
+    pub const LINE: &str = "\u{e738}";
+    pub const LINK: &str = "\u{e71b}";
+    pub const LIST: &str = "\u{e8fd}";
+    pub const MARKER: &str = "\u{e7e6}";
+    pub const MENU: &str = "\u{e700}";
     pub const MORE: &str = "\u{e712}";
     pub const NOTE: &str = "\u{e70b}";
+    pub const OPENED: &str = "\u{e70d}";
+    pub const OVAL: &str = "\u{ea3a}";
+    pub const PASTE: &str = "\u{e77f}";
+    pub const PEN: &str = "\u{e76d}";
+    pub const PHOTO: &str = "\u{e722}";
     pub const PIN: &str = "\u{e718}";
+    pub const PLAN: &str = "\u{e9d5}";
+    pub const PLAY: &str = "\u{e768}";
+    pub const POINTER: &str = "\u{e8b0}";
+    pub const PREVIEW: &str = "\u{e890}";
+    pub const REDO: &str = "\u{e7a6}";
     pub const RESTORE: &str = "\u{e7a7}";
     pub const RIGHT: &str = "\u{e76c}";
+    pub const RUBBER: &str = "\u{e75c}";
     pub const SEARCH: &str = "\u{e721}";
     pub const SETTINGS: &str = "\u{e713}";
     pub const SORT: &str = "\u{e8cb}";
     pub const TAG: &str = "\u{e8ec}";
     pub const TASK: &str = "\u{e73a}";
     pub const TEXT: &str = "\u{e8d2}";
+    pub const TIDY: &str = "\u{e8a9}";
     pub const TRASH: &str = "\u{e74d}";
+    pub const UNDO: &str = "\u{e7a7}";
     pub const UP: &str = "\u{e74a}";
+    pub const WEB: &str = "\u{e774}";
 }
 
 /// Fonts are mapped and not read: Windows shares these pages with every other program, and only
@@ -259,7 +292,7 @@ fn fonts() -> FontDefinitions {
     static LOADED: OnceLock<Vec<(&str, &[u8])>> = OnceLock::new();
     let loaded = LOADED.get_or_init(|| {
         // Later ones fill in for characters the earlier ones do not have.
-        ["segoeui.ttf", "seguisb.ttf", "SegoeIcons.ttf", "segmdl2.ttf", "seguisym.ttf", "seguiemj.ttf", "msyh.ttc", "malgun.ttf"]
+        ["segoeui.ttf", "seguisb.ttf", "SegoeIcons.ttf", "segmdl2.ttf", "seguisym.ttf", "seguiemj.ttf", "msyh.ttc", "malgun.ttf", "CascadiaMono.ttf", "consola.ttf"]
             .into_iter()
             .filter_map(|name| Some((name, system_font(name)?)))
             .collect()
@@ -279,12 +312,16 @@ fn fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::empty();
     fonts.families.insert(FontFamily::Proportional, family(&[]));
     fonts.families.insert(FontFamily::Monospace, family(&[]));
+    fonts.families.insert(FontFamily::Name("code".into()), family(if has("CascadiaMono.ttf") { &["CascadiaMono.ttf"] } else { &["consola.ttf"] }));
     fonts.families.insert(FontFamily::Name("bold".into()), family(&["seguisb.ttf"]));
     fonts.families.insert(FontFamily::Name("symbols".into()), family(&["SegoeIcons.ttf", "segmdl2.ttf"]));
     for (name, bytes) in loaded {
         let mut data = FontData::from_static(bytes);
         if matches!(*name, "SegoeIcons.ttf" | "segmdl2.ttf") {
             data.tweak.y_offset_factor = 0.09; // on one level with the text next to it
+        }
+        if *name == "CascadiaMono.ttf" {
+            data.tweak.y_offset_factor = 0.3;
         }
         fonts.font_data.insert(name.to_string(), Arc::new(data));
     }
@@ -332,6 +369,7 @@ pub fn set_look(ctx: &Context, look: Option<&Look>) {
             .into();
             // Moving things and a blinking caret would mean drawing without anybody doing anything.
             style.animation_time = 0.0;
+            style.scroll_animation = egui::style::ScrollAnimation::none();
             style.visuals.text_cursor.blink = false;
             style.visuals.text_cursor.stroke = Stroke::new(2.0, c.primary);
             style.interaction.selectable_labels = false;

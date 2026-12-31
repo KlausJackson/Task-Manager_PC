@@ -9,7 +9,7 @@ use super::time::ago;
 use super::widgets::*;
 use super::{Action, Data};
 
-fn title(ui: &mut Ui, title: &str) {
+pub fn title(ui: &mut Ui, title: &str) {
     let title = one_line(ui, title, bold(24.0), colors(ui).text, 400.0);
     let (rect, _) = ui.allocate_exact_size(vec2(title.size().x, 38.0), Sense::hover());
     ui.painter().galley(pos2(rect.left(), rect.center().y - title.size().y / 2.0), title, colors(ui).text);
@@ -134,7 +134,7 @@ fn setting_list(ui: &mut Ui, data: &Data, is_autostart: bool, actions: &mut Vec<
             if label.chars().count() > 16 {
                 label = label.chars().take(15).collect::<String>() + "…";
             }
-            let choose = button(ui, Kind::Plain, Some(icon::DOWN), &label).on_hover_text("Choose a theme");
+            let choose = button(ui, Kind::Plain, Some(icon::OPENED), &label).on_hover_text("Choose a theme");
             menu(&choose, |ui| {
                 for other in std::iter::once("").chain(data.themes.iter().map(String::as_str)) {
                     if menu_choice(ui, None, &name(other), other == current, true) {
@@ -142,6 +142,16 @@ fn setting_list(ui: &mut Ui, data: &Data, is_autostart: bool, actions: &mut Vec<
                     }
                 }
             });
+        });
+        ui.separator();
+        row(ui, "Hidden sidebar", "What brings it back after you hide it. Ctrl+\\ always does.", 330.0, |ui| {
+            let is_hovered = data.is_sidebar_hovered();
+            for (value, label) in [("button", "With a button"), ("hover", "Mouse at the left edge")] {
+                let kind = if is_hovered == (value == "hover") { Kind::On } else { Kind::Plain };
+                if button(ui, kind, None, label).clicked() {
+                    actions.push(Action::Set("sidebarBack", value.into()));
+                }
+            }
         });
         ui.separator();
         row(ui, "Font size", "Icons and spacing grow with it. Also Ctrl + and Ctrl −.", 310.0, |ui| {
@@ -159,6 +169,21 @@ fn setting_list(ui: &mut Ui, data: &Data, is_autostart: bool, actions: &mut Vec<
             if switch(ui, is_on, "Keep running when closed").clicked() {
                 actions.push(Action::Set("closeToTray", (!is_on).to_string()));
             }
+        });
+        ui.separator();
+        row(ui, "Workspaces", "Other notes in a folder of their own, in a window of their own.", 200.0, |ui| {
+            let choose = button(ui, Kind::Plain, Some(icon::OPENED), "Open a workspace");
+            menu(&choose, |ui| {
+                for folder in super::workspaces(&data.settings) {
+                    let name = std::path::Path::new(&folder).file_name().map_or(folder.clone(), |name| name.to_string_lossy().into_owned());
+                    if menu_choice(ui, None, &name, false, true) {
+                        actions.push(Action::change(move |_| Ok(crate::system::open_workspace(std::path::Path::new(&folder))?)));
+                    }
+                }
+                if menu_choice(ui, None, "Choose a folder…", false, true) {
+                    actions.push(Action::pick_workspace());
+                }
+            });
         });
         ui.separator();
         row(ui, "Start with Windows", "Starts in the tray when you sign in.", SWITCH, |ui| {

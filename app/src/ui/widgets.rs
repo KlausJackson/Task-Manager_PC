@@ -2,13 +2,16 @@
 
 use std::sync::Arc;
 
+use chrono::{Datelike, Days, Months, NaiveDate};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
+    FontId,
     pos2, vec2, Align2, Button, Color32, CornerRadius, CursorIcon, Frame, Galley, Id, Margin, Painter, Popup,
     PopupCloseBehavior, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, WidgetType,
 };
 use task_core::{Priority, Tag};
 
+use super::time::today;
 use super::theme::{bold, colors, icon, symbols, tag_color, text, Colors};
 
 pub const PRIORITIES: [(Priority, &str); 3] =
@@ -95,6 +98,24 @@ pub fn button_sized(ui: &mut Ui, kind: Kind, symbol: Option<&str>, label: &str, 
 pub fn icon_button(ui: &mut Ui, symbol: &str, tip: &str, is_on: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
     paint_icon_button(ui, rect, response, symbol, tip, is_on, 17.0)
+}
+
+/// A row of text that can be clicked, as wide as `width`.
+pub fn flat(ui: &mut Ui, symbol: &str, label: &str, width: f32) -> Response {
+    let c = colors(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(width.max(40.0), 32.0), Sense::click());
+    describe(&response, WidgetType::Button, label);
+    if ui.is_rect_visible(rect) {
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(rect, c.round(7), c.hover_strong);
+        }
+        let left = if symbol.is_empty() { 6.0 } else { 28.0 };
+        ui.painter().text(pos2(rect.left() + 14.0, rect.center().y), Align2::CENTER_CENTER, symbol, symbols(13.0), c.muted);
+        let galley = one_line(ui, label, text(13.5), c.text, rect.width() - left - 6.0);
+        ui.painter().galley(pos2(rect.left() + left, rect.center().y - galley.size().y / 2.0), galley, c.text);
+        focus_ring(ui, &response, 7);
+    }
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// At a fixed place, which is what cards need.
@@ -215,7 +236,24 @@ pub fn switch(ui: &mut Ui, is_on: bool, label: &str) -> Response {
 }
 
 pub fn field<'a>(value: &'a mut String, hint: &str, limit: usize) -> TextEdit<'a> {
-    TextEdit::singleline(value).hint_text(hint.to_owned()).char_limit(limit).margin(Margin::symmetric(12, 8))
+    TextEdit::singleline(value).hint_text(hint.to_owned()).char_limit(limit).margin(Margin::symmetric(12, 10))
+}
+
+/// A field for more than one line, with some air between them.
+pub fn many_lines(ui: &mut Ui, id: Id, value: &mut String, hint: &str, rows: usize, font: Option<FontId>) -> Response {
+    const HEIGHT: f32 = 24.0;
+    let (is_code, font, color) = (font.is_some(), font.unwrap_or_else(|| text(14.0)), colors(ui).text);
+    let hint = RichText::new(hint).font(font.clone()).line_height(Some(HEIGHT));
+    let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, width: f32| {
+        let format = egui::TextFormat { font_id: font.clone(), color, line_height: Some(HEIGHT), valign: egui::Align::Center, ..Default::default() };
+        let mut job = egui::text::LayoutJob::single_section(buffer.as_str().to_owned(), format);
+        job.wrap.max_width = width;
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    };
+    let mut edit = TextEdit::multiline(value).id(id).hint_text(hint).desired_width(f32::INFINITY).margin(Margin { left: 12, right: 12, top: 12, bottom: 8 }).lock_focus(is_code);
+    edit = edit.layouter(&mut layouter);
+    let least = vec2(0.0, HEIGHT * rows as f32 + 20.0);
+    ui.add(edit.desired_rows(rows).min_size(least))
 }
 
 pub fn search_field(ui: &mut Ui, id: Id, value: &mut String, hint: &str, width: f32) -> Response {
@@ -354,4 +392,112 @@ pub fn close_menu(ui: &Ui) {
 pub fn list_frame(ui: &Ui) -> Frame {
     let c = colors(ui);
     Frame::new().fill(c.card).stroke(Stroke::new(1.0, c.line)).corner_radius(CornerRadius::same(c.round(12)))
+}
+
+// -------------------------------------------------------- parts of a page
+
+/// The views of one page next to each other.
+pub fn tab_row<T: Copy + PartialEq>(ui: &mut Ui, tabs: &[(T, &str)], current: &mut T) -> bool {
+    let c = colors(ui);
+    let before = *current;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (tab, label) in tabs {
+            let is_current = tab == current;
+            let galley = one_line(ui, label, if is_current { bold(14.0) } else { text(14.0) }, if is_current { c.on_soft } else { c.muted }, 200.0);
+            let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 24.0, 34.0), Sense::click());
+            describe(&response, WidgetType::Button, label);
+            if is_current || response.hovered() {
+                ui.painter().rect_filled(rect, c.round(8), if is_current { c.soft } else { c.hover });
+            }
+            ui.painter().galley(rect.center() - galley.size() / 2.0, galley, c.text);
+            focus_ring(ui, &response, 8);
+            if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                *current = *tab;
+            }
+        }
+    });
+    before != *current
+}
+
+/// A box with a title, across the page.
+pub fn section<R>(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let inner = list_frame(ui).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 9.0;
+        if !title.is_empty() {
+            let galley = one_line(ui, title, bold(15.0), colors(ui).text, ui.available_width());
+            ui.label(galley);
+        }
+        content(ui)
+    });
+    ui.add_space(6.0);
+    inner.inner
+}
+
+pub fn note_line(ui: &mut Ui, content: &str) {
+    let color = colors(ui).muted;
+    ui.add(egui::Label::new(RichText::new(content).font(text(13.5)).color(color)).wrap());
+}
+
+/// Everything below the title of a page.
+pub fn scrolled(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_max_width(ui.available_width() - super::cards::SCROLL_BAR);
+        content(ui);
+        ui.add_space(20.0);
+    });
+}
+
+/// One month to choose a day from. Returns the chosen one.
+pub fn calendar(ui: &mut Ui, month: &mut NaiveDate, current: NaiveDate) -> Option<NaiveDate> {
+    const CELL: Vec2 = vec2(35.0, 30.0);
+    let mut chosen = None;
+    let c = colors(ui);
+    ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+    ui.spacing_mut().interact_size.y = 18.0;
+    ui.horizontal(|ui| {
+        if icon_button(ui, icon::LEFT, "Previous month", false).clicked() {
+            *month = *month - Months::new(1);
+        }
+        let label = RichText::new(month.format("%B %Y").to_string()).font(bold(14.0));
+        ui.add_sized([CELL.x * 7.0 - 72.0, 34.0], egui::Label::new(label));
+        if icon_button(ui, icon::RIGHT, "Next month", false).clicked() {
+            *month = *month + Months::new(1);
+        }
+    });
+    ui.horizontal(|ui| {
+        for name in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
+            let (rect, _) = ui.allocate_exact_size(vec2(CELL.x, 18.0), Sense::hover());
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, name, text(12.5), c.muted);
+        }
+    });
+    let first = *month - Days::new(month.weekday().num_days_from_monday().into());
+    for week in 0..6 {
+        ui.horizontal(|ui| {
+            for weekday in 0..7 {
+                let day = first + Days::new(week * 7 + weekday);
+                let (rect, response) = ui.allocate_exact_size(CELL, Sense::click());
+                describe(&response, WidgetType::Button, &day.format("%-d %B %Y").to_string());
+                let is_chosen = day == current;
+                if is_chosen {
+                    ui.painter().rect_filled(rect.shrink(1.0), c.round(8), c.primary);
+                } else if response.hovered() || response.has_focus() {
+                    ui.painter().rect_filled(rect.shrink(1.0), c.round(8), c.hover_strong);
+                }
+                let color = match () {
+                    _ if is_chosen => c.on_primary,
+                    _ if day == today() => c.primary,
+                    _ if day.month() != month.month() || day < today() => c.muted,
+                    _ => c.text,
+                };
+                let font = if day == today() { bold(13.5) } else { text(13.5) };
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, day.day().to_string(), font, color);
+                if response.clicked() {
+                    chosen = Some(day);
+                }
+            }
+        });
+    }
+    chosen
 }

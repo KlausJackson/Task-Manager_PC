@@ -3,11 +3,22 @@
 //! The parts of a page only draw, and put what the user did into a list of [`Action`]s. Those run
 //! after drawing, in [`View::run`], which is the only place that changes data.
 
+mod assistant;
+mod automation;
+mod canvas;
 mod cards;
+mod chart;
+mod details;
 mod dialogs;
 mod doc;
 mod editor;
+mod insights;
+mod knowledge;
+mod markdown;
+mod objects;
 mod pages;
+mod projects;
+mod table;
 #[cfg(test)]
 mod tests;
 pub mod theme;
@@ -16,28 +27,37 @@ mod widgets;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use egui::{
     pos2, vec2, Align2, CentralPanel, Color32, Context, CursorIcon, Frame, Id, Key, Margin, Modifiers, Order, Panel,
     Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, ThemePreference, Ui, WidgetType,
 };
-use task_core::{Group, Note, Notification, Result, SortField, Store, Tag};
+use serde_json::{json, Value};
+use task_core::{Group, Note, NoteName, Notification, Picture as Sketch, Result, SortField, Store, Tag, Topic};
 
 use crate::look::{Look, Material, Themes};
 use crate::raster::Backdrop;
 use crate::system;
+use canvas::Pictures;
 use cards::{Dragged, List};
+use details::Details;
 use dialogs::{Confirm, Dialog, GroupForm, TagForm};
 use editor::Editor;
+use knowledge::Mind;
 use theme::{bold, colors, icon, symbols, text};
 use widgets::{button_sized, describe, icon_button_at, Kind, Mark};
 
-pub use time::now;
+pub use time::{clock, now, offset};
 
+/// The width of the sidebar.
+const SIDEBAR: f32 = 228.0;
 const SNACK_TIME: f64 = 5.0;
 /// How often "5 minutes ago" and "overdue" are brought up to date.
 const REFRESH: f64 = 60.0;
+/// While somebody writes, what is known about the note is only looked up this often.
+const DETAILS_PAUSE: f64 = 5.0;
 
 /// Something the window should show when it opens.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +65,9 @@ pub enum Request {
     Note(String),
     NewNote,
     Notifications,
+    /// Whatever was there last.
+    Window,
+    Search(String),
 }
 
 /// What only the window itself can do, and what must not block it.
@@ -53,8 +76,48 @@ pub enum Host {
     PickFiles { note: String },
     PickThemes,
     CopyFiles { note: String, paths: Vec<PathBuf> },
+    /// A part of the screen that the user chooses becomes a drawing in the note.
+    Capture { note: String },
+    PastePicture { note: String },
     /// The colors or the size of everything.
     ThemeChanged,
+    Work(Work),
+}
+
+/// Something slow for another thread. What it finds goes back to the page.
+#[derive(Clone)]
+pub struct Work(std::sync::Arc<dyn Fn() -> Found + Send + Sync>);
+
+type Then = Box<dyn FnOnce(Option<&mut (dyn Part + 'static)>, &mut Store) -> Result<Option<String>> + Send>;
+
+pub struct Found {
+    then: Then,
+    is_change: bool,
+}
+
+impl Found {
+    /// Without a window, only what belongs into the store is kept.
+    pub fn keep(self, store: &mut Store) {
+        let _ = (self.then)(None, store);
+    }
+}
+
+impl Work {
+    pub fn run(&self) -> Found {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Work {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Work")
+    }
+}
+
+impl PartialEq for Work {
+    fn eq(&self, _: &Self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,6 +125,11 @@ enum Page {
     Notes,
     Groups,
     Editor,
+    Knowledge,
+    Projects,
+    Automation,
+    Assistant,
+    Insights,
     Notifications,
     Trash,
     Settings,
@@ -78,19 +146,46 @@ enum Action {
     /// Search, filter or sorting changed.
     Search,
     Sort(SortField, bool),
+    /// Click with Ctrl, or with Shift for all up to there.
+    Select(String, bool),
+    SelectAll(bool),
+    Many(Vec<String>, Many),
+    Do(Change),
+    Work(Work),
+    /// Looks at everything again.
+    Refresh,
+    /// One after the other.
+    Both(Box<Action>, Box<Action>),
+    /// Tells something, maybe with a way back.
+    Say(String, Option<Box<Action>>),
     ToggleTask { note: String, index: usize, checked: bool },
     Pin(String, bool),
     TrashNote(String),
     Restore(String),
     DeleteNote(String),
     EmptyTrash,
+    RestoreMany(Vec<String>),
+    ShowDetails(String),
+    Connect(String, String, bool),
+    OpenTitle(String),
+    OpenLink(String),
+    AddTopic(String, &'static str),
+    AddAlias(String, String),
+    ShowTopic(String),
+    AddSource(String, String),
+    DeleteSource(String),
+    AskAbout(String),
+    JumpTo(usize),
+    Capture,
+    PastePicture,
     NoteTags(String, Vec<String>),
     GroupTags(String, Vec<String>),
     DropOnTag(Dragged, Tag),
-    MoveToGroup(String, Option<Group>),
+    MoveToGroup(Vec<String>, Option<Group>),
     Ask(Box<Confirm>),
     EditTag(Option<Tag>, NewFor),
-    EditGroup(Option<Group>, Option<String>),
+    /// The notes go into the new group.
+    EditGroup(Option<Group>, Vec<String>),
     TagNote { tag: String, note: String, on: bool },
     SaveTag,
     SaveGroup,
@@ -113,12 +208,114 @@ enum Action {
     Discard,
 }
 
+/// A page that looks after itself.
+trait Part {
+    fn load(&mut self, store: &Store) -> Result<()>;
+    fn show(&mut self, ui: &mut Ui, data: &Data, actions: &mut Vec<Action>);
+    fn as_any(&mut self) -> &mut dyn std::any::Any;
+    /// Closes what was opened last. False if there is nothing to close.
+    fn back(&mut self) -> bool {
+        false
+    }
+}
+
+impl Page {
+    fn part(self) -> Option<Box<dyn Part>> {
+        Some(match self {
+            Page::Projects => Box::<projects::Projects>::default(),
+            Page::Automation => Box::<automation::Automation>::default(),
+            Page::Assistant => Box::<assistant::Assistant>::default(),
+            Page::Insights => Box::<insights::Insights>::default(),
+            _ => return None,
+        })
+    }
+}
+
+fn workspaces(settings: &HashMap<String, String>) -> Vec<String> {
+    settings.get("workspaces").and_then(|all| serde_json::from_str(all).ok()).unwrap_or_default()
+}
+
+/// Something a page does with the data. It may have something to say afterwards.
+#[derive(Clone)]
+struct Change(Rc<dyn Fn(&mut Store) -> Result<Option<String>>>);
+
+impl std::fmt::Debug for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Change")
+    }
+}
+
+impl Action {
+    fn change(change: impl Fn(&mut Store) -> Result<()> + 'static) -> Self {
+        Action::Do(Change(Rc::new(move |store| change(store).map(|()| None))))
+    }
+
+    /// `job` runs on another thread. `then` gets the page, if it is still open, and may say something.
+    fn work<P: Part + 'static, T: Send + 'static>(
+        job: impl Fn() -> T + Send + Sync + 'static,
+        then: impl Fn(Option<&mut P>, T, &mut Store) -> Result<Option<String>> + Send + Sync + 'static,
+    ) -> Self {
+        let then = std::sync::Arc::new(then);
+        Action::Work(Work(std::sync::Arc::new(move || {
+            let (found, then) = (job(), then.clone());
+            Found { then: Box::new(move |part, store| then(part.and_then(|part| part.as_any().downcast_mut::<P>()), found, store)), is_change: true }
+        })))
+    }
+
+    /// Only for the page itself. The data does not change.
+    fn look<P: Part + 'static, T: Send + 'static>(job: impl Fn() -> T + Send + Sync + 'static, then: impl Fn(&mut P, T) + Send + Sync + 'static) -> Self {
+        let then = std::sync::Arc::new(then);
+        Action::Work(Work(std::sync::Arc::new(move || {
+            let (found, then) = (job(), then.clone());
+            Found { then: Box::new(move |part, _| Ok(part.and_then(|part| part.as_any().downcast_mut::<P>()).map(|part| then(part, found)).and(None))), is_change: false }
+        })))
+    }
+
+    /// Another folder of data, with a window of its own.
+    fn pick_workspace() -> Self {
+        Action::Work(Work(std::sync::Arc::new(|| {
+            let folder = rfd::FileDialog::new().set_title("Folder of the workspace").pick_folder();
+            Found {
+                then: Box::new(move |_, store| {
+                    let Some(folder) = folder else { return Ok(None) };
+                    let folder = folder.display().to_string();
+                    let mut all = workspaces(&store.settings()?);
+                    if !all.contains(&folder) {
+                        all.push(folder.clone());
+                        store.set_setting("workspaces", &json!(all).to_string())?;
+                    }
+                    system::open_workspace(std::path::Path::new(&folder))?;
+                    Ok(None)
+                }),
+                is_change: true,
+            }
+        })))
+    }
+
+    fn ask(title: &str, text: &str, button: &'static str, action: Action) -> Self {
+        Action::Ask(Box::new(Confirm { title: title.into(), text: text.into(), button, action, other: None }))
+    }
+
+    /// The same with something to tell when it is done.
+    fn change_and_say(change: impl Fn(&mut Store) -> Result<String> + 'static) -> Self {
+        Action::Do(Change(Rc::new(move |store| change(store).map(Some))))
+    }
+}
+
+/// What can be done with several notes at once.
+#[derive(Clone, Debug)]
+enum Many {
+    Pin(bool),
+    Trash,
+    Tag(Tag, bool),
+}
+
 /// What gets the tag that is about to be created.
 #[derive(Clone, Debug, PartialEq)]
 enum NewFor {
     Nothing,
     OpenNote,
-    Note(String),
+    Notes(Vec<String>),
     Group(String),
 }
 
@@ -133,6 +330,13 @@ struct Data {
     themes: Vec<String>,
     /// The theme in use only works in light or in dark.
     forced_dark: Option<bool>,
+    /// All notes, and what else the editor needs while it is open.
+    names: Vec<NoteName>,
+    topics: Vec<Topic>,
+    /// Notes that are shown inside the open one.
+    embeds: HashMap<String, Note>,
+    details: Option<Details>,
+    pictures: Pictures,
 }
 
 impl Data {
@@ -142,6 +346,15 @@ impl Data {
 
     fn group(&self, id: &str) -> Option<&Group> {
         self.groups.iter().find(|group| group.id == id)
+    }
+
+    fn is_sidebar_hidden(&self) -> bool {
+        self.setting("sidebar") == Some("false")
+    }
+
+    /// The mouse brings a hidden sidebar back. Else there is a button.
+    fn is_sidebar_hovered(&self) -> bool {
+        self.setting("sidebarBack") != Some("button")
     }
 
     fn setting(&self, key: &str) -> Option<&str> {
@@ -165,7 +378,8 @@ impl Data {
 struct Snack {
     text: String,
     undo: Option<Action>,
-    until: f64,
+    /// Counts from the first time it is drawn. The last frame before that may be long ago.
+    until: Option<f64>,
 }
 
 /// The picture behind everything, and what it was painted for.
@@ -202,6 +416,8 @@ pub struct View {
     list: List,
     trash: List,
     editor: Option<Editor>,
+    mind: Option<Mind>,
+    part: Option<(Page, Box<dyn Part>)>,
     notifications: Vec<Notification>,
     is_autostart: bool,
     dialog: Option<Dialog>,
@@ -211,6 +427,9 @@ pub struct View {
     is_see_through: bool,
     picture: Picture,
     refresh_at: f64,
+    details_at: f64,
+    /// The hidden sidebar is over the page until this time.
+    peek: Option<f64>,
     /// Taken by the window after every frame.
     pub host: Vec<Host>,
     /// Data was changed. Reset by the window.
@@ -228,6 +447,8 @@ impl View {
             list: List::default(),
             trash: List::default(),
             editor: None,
+            mind: None,
+            part: None,
             notifications: Vec::new(),
             is_autostart: false,
             dialog: None,
@@ -236,13 +457,58 @@ impl View {
             is_see_through: false,
             picture: Picture::default(),
             refresh_at: 0.0,
+            details_at: 0.0,
+            peek: None,
             host: vec![Host::ThemeChanged],
             has_changed: false,
         };
+        view.data.pictures = Pictures::new(store.folder());
         view.reload(store);
         view.apply_theme();
         view.wear(store);
+        // Whatever cannot be found any more is simply not opened.
+        let session = view.data.setting("session").and_then(|session| serde_json::from_str(session).ok());
+        if let Some(session) = session {
+            let _ = view.restore(&session, store);
+        }
         view
+    }
+
+    /// What is on the screen, so that the next window shows the same.
+    pub fn session(&self) -> String {
+        let note = self.editor.as_ref().filter(|editor| editor.is_stored()).map(|editor| {
+            let (scroll, caret) = editor.position(&self.ctx);
+            json!({ "id": editor.id(), "scroll": scroll, "caret": caret })
+        });
+        let page = if self.page == Page::Editor { self.return_to } else { self.page };
+        json!({ "page": page.name(), "list": self.list.session(), "note": note }).to_string()
+    }
+
+    fn restore(&mut self, session: &Value, store: &mut Store) -> Result<()> {
+        self.list.restore(&session["list"]);
+        let page = PAGES.into_iter().find(|page| Some(page.name()) == session["page"].as_str());
+        let scroll = self.list.scroll();
+        self.go(page.unwrap_or(Page::Notes), store)?;
+        self.list.scroll_to(scroll);
+        let note = &session["note"];
+        if let Some(id) = note["id"].as_str().filter(|id| store.note(id).is_ok_and(|note| !note.is_deleted)) {
+            self.open_note(id, store)?;
+            if let Some(editor) = &mut self.editor {
+                let place = (note["scroll"].as_f64().unwrap_or(0.0) as f32, note["caret"].as_u64().unwrap_or(0) as usize);
+                editor.restore(&self.ctx, place);
+            }
+        }
+        Ok(())
+    }
+
+    /// A file that was made for a note is there to be drawn on.
+    pub fn add_picture(&mut self, note: &str, result: std::result::Result<Sketch, String>) {
+        match (result, self.editor.as_mut().filter(|editor| editor.id() == note)) {
+            (Ok(picture), Some(editor)) => editor.insert_picture(&self.ctx, picture),
+            (Err(error), _) => self.say(error, None),
+            _ => {}
+        }
+        self.ctx.request_repaint();
     }
 
     /// `None` follows Windows.
@@ -352,6 +618,11 @@ impl View {
             Request::NewNote => self.run(Action::NewNote, store),
             Request::Notifications => self.run(Action::Go(Page::Notifications), store),
             Request::Note(id) => self.open_note(&id, store),
+            Request::Window => Ok(()),
+            Request::Search(words) => self.go(Page::Notes, store).and_then(|()| {
+                self.list.search(words);
+                self.load(store)
+            }),
         };
         self.report(result);
     }
@@ -361,6 +632,42 @@ impl View {
         if let Some(editor) = &mut self.editor {
             let result = editor.save(store, false);
             self.report(result);
+        }
+    }
+
+    /// The note that somebody writes in.
+    pub fn open_id(&self) -> Option<&str> {
+        self.editor.as_ref().map(Editor::id)
+    }
+
+    /// What another thread found for a page.
+    pub fn found(&mut self, found: Found, store: &mut Store) {
+        let part = self.part.as_mut().map(|(_, part)| &mut **part);
+        match (found.then)(part, store) {
+            Ok(Some(text)) => self.say(text, None),
+            result => self.report(result.map(drop)),
+        }
+        if found.is_change {
+            self.has_changed = true;
+            self.reload(store);
+        }
+        self.ctx.request_repaint();
+    }
+
+    pub fn tell(&mut self, text: String) {
+        self.say(text, None);
+        self.ctx.request_repaint();
+    }
+
+    /// Another program may have changed the open note, or moved it to the trash.
+    pub fn follow_note(&mut self, store: &mut Store) {
+        let Some(note) = self.editor.as_ref().filter(|editor| editor.is_stored()).and_then(|editor| store.note(editor.id()).ok()) else { return };
+        if note.is_deleted {
+            self.editor = None;
+            let result = self.go(self.return_to, store);
+            self.report(result);
+        } else if let Some(editor) = &mut self.editor {
+            editor.follow(&self.ctx, note);
         }
     }
 
@@ -390,8 +697,7 @@ impl View {
     }
 
     fn say(&mut self, text: impl Into<String>, undo: Option<Action>) {
-        let until = self.ctx.input(|input| input.time) + SNACK_TIME;
-        self.snack = Some(Snack { text: text.into(), undo, until });
+        self.snack = Some(Snack { text: text.into(), undo, until: None });
         self.ctx.request_repaint();
     }
 
@@ -406,8 +712,33 @@ impl View {
                 self.is_autostart = system::is_autostart();
                 self.data.themes = Themes::new(store.folder()).list();
             }
-            Page::Editor => {}
+            Page::Knowledge => self.mind.get_or_insert_default().load(store)?,
+            Page::Editor => self.load_for_editor(store)?,
+            page => {
+                if self.part.as_ref().is_none_or(|(of, _)| *of != page) {
+                    self.part = page.part().map(|part| (page, part));
+                }
+                if let Some((_, part)) = &mut self.part {
+                    part.load(store)?;
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn load_for_editor(&mut self, store: &Store) -> Result<()> {
+        self.data.names = store.names()?;
+        self.data.topics = store.topics()?;
+        self.data.embeds.clear();
+        let Some(editor) = &self.editor else { return Ok(()) };
+        for id in editor.embeds() {
+            if let Some(note) = store.note(id).ok().filter(|note| !note.is_deleted) {
+                self.data.embeds.insert(id.into(), note);
+            }
+        }
+        let is_wanted = self.data.setting("details") == Some("true") && editor.is_stored();
+        self.data.details = if is_wanted { Some(Details::load(store, editor.id())?) } else { None };
+        self.details_at = self.ctx.input(|input| input.time) + DETAILS_PAUSE;
         Ok(())
     }
 
@@ -415,10 +746,17 @@ impl View {
     fn go(&mut self, page: Page, store: &mut Store) -> Result<()> {
         if let Some(editor) = &mut self.editor {
             editor.save(store, false)?;
+            if let Some((old, new)) = editor.take_renamed() {
+                store.rename_references(&old, &new, now())?;
+            }
         }
         self.editor = None;
+        self.data.pictures.forget();
+        (self.data.names, self.data.topics, self.data.details) = Default::default();
+        self.data.embeds.clear();
         match page {
             Page::Notes | Page::Groups => self.return_to = page,
+            _ if page == Page::Knowledge || page.part().is_some() => self.return_to = page,
             Page::Editor => {}
             _ => self.return_to = Page::Notes,
         }
@@ -426,6 +764,11 @@ impl View {
         self.list.reset_view();
         // Nothing of another page needs to stay in memory.
         self.notifications = Vec::new();
+        // A page that leads to a note is still the same afterwards.
+        if self.return_to != Page::Knowledge {
+            self.mind = None;
+        }
+        self.part.take_if(|(of, _)| *of != self.return_to);
         self.trash = List::default();
         self.load(store)
     }
@@ -441,7 +784,7 @@ impl View {
         }
         self.go(Page::Editor, store)?;
         self.editor = Some(Editor::open(note));
-        Ok(())
+        self.load_for_editor(store)
     }
 
     // ------------------------------------------------------------- drawing
@@ -457,6 +800,7 @@ impl View {
         let mut actions = Vec::new();
         self.shortcuts(ui, &mut actions);
         self.sidebar(ui, &mut actions);
+        self.list.left = self.page_left(ui);
         let c = colors(ui);
         let margin = if self.page == Page::Editor { Margin { left: 16, right: 8, top: 12, bottom: 0 } } else { Margin { left: 26, right: 12, top: 18, bottom: 0 } };
         CentralPanel::default().frame(Frame::new().fill(c.page).inner_margin(margin)).show_inside(ui, |ui| {
@@ -466,13 +810,24 @@ impl View {
                 Page::Trash => cards::trash_page(ui, &mut self.trash, &self.data, &mut actions),
                 Page::Notifications => pages::notifications(ui, &self.notifications, &mut actions),
                 Page::Settings => pages::settings(ui, &self.data, self.is_autostart, &mut actions),
+                Page::Knowledge => {
+                    if let Some(mind) = &mut self.mind {
+                        mind.show(ui, &self.data, &mut actions);
+                    }
+                }
                 Page::Editor => {
                     if let Some(editor) = &mut self.editor {
                         editor.show(ui, &self.data, &mut actions);
                     }
                 }
+                _ => {
+                    if let Some((_, part)) = &mut self.part {
+                        part.show(ui, &self.data, &mut actions);
+                    }
+                }
             }
         });
+        self.peek_sidebar(ui, &mut actions);
         self.files_from_outside(ui);
         if let Some(dialog) = &mut self.dialog {
             dialogs::show(ui.ctx(), dialog, &self.data, &mut actions);
@@ -483,7 +838,12 @@ impl View {
         if let Some(editor) = &mut self.editor {
             let result = editor.autosave(ui.ctx(), store);
             self.has_changed = true;
-            self.report(result);
+            let is_saved = matches!(result, Ok(true));
+            self.report(result.map(|_| ()));
+            if is_saved && time >= self.details_at {
+                let result = self.load_for_editor(store);
+                self.report(result);
+            }
         }
         if !actions.is_empty() {
             // What was drawn is out of date now.
@@ -504,11 +864,30 @@ impl View {
         if pressed(Modifiers::CTRL, Key::N) {
             actions.push(Action::NewNote);
         }
+        if pressed(Modifiers::CTRL, Key::Backslash) {
+            actions.push(Action::Set("sidebar", self.data.is_sidebar_hidden().to_string()));
+        }
         if pressed(Modifiers::CTRL, Key::F) {
-            if !matches!(self.page, Page::Notes | Page::Groups) {
-                actions.push(Action::Go(Page::Notes));
+            if let Some(editor) = &mut self.editor {
+                editor.open_find(ui.ctx());
+            } else {
+                if !matches!(self.page, Page::Notes | Page::Groups) {
+                    actions.push(Action::Go(Page::Notes));
+                }
+                ui.memory_mut(|memory| memory.request_focus(cards::search_id()));
             }
-            ui.memory_mut(|memory| memory.request_focus(cards::search_id()));
+        }
+        if matches!(self.page, Page::Notes | Page::Groups) && ui.memory(|memory| memory.focused()).is_none_or(|id| id != cards::search_id()) {
+            let selected = self.list.selected.clone();
+            if pressed(Modifiers::CTRL, Key::A) {
+                actions.push(Action::SelectAll(true));
+            }
+            if !selected.is_empty() && pressed(Modifiers::NONE, Key::Escape) {
+                actions.push(Action::SelectAll(false));
+            }
+            if !selected.is_empty() && pressed(Modifiers::NONE, Key::Delete) {
+                actions.push(Action::Many(selected, Many::Trash));
+            }
         }
         let sizes = theme::FONT_SIZES;
         let current = sizes.iter().position(|size| *size == self.data.font_size()).unwrap_or(0);
@@ -525,21 +904,103 @@ impl View {
         if let Some(size) = size {
             actions.push(Action::Set("fontSize", size.to_string()));
         }
-        if self.page == Page::Editor && pressed(Modifiers::NONE, Key::Escape) {
+        let is_free = self.editor.as_ref().is_some_and(|editor| !editor.takes_escape());
+        if is_free && pressed(Modifiers::NONE, Key::Escape) {
             actions.push(Action::Back);
+        }
+        let is_writing = ui.memory(|memory| memory.focused()).is_some();
+        if let Some((_, part)) = self.part.as_mut().filter(|(of, _)| *of == self.page && !is_writing) {
+            if ui.input(|input| input.key_pressed(Key::Escape)) && part.back() {
+                ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+            }
         }
     }
 
     fn sidebar(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let c = colors(ui);
         let frame = Frame::new().fill(c.side).inner_margin(Margin { left: 12, right: 12, top: 18, bottom: 14 });
-        let panel = Panel::left("sidebar").resizable(false).exact_size(228.0).show_separator_line(true).frame(frame);
-        panel.show_inside(ui, |ui| {
+        if self.data.is_sidebar_hidden() {
+            if !self.data.is_sidebar_hovered() {
+                // Only a button, which brings it back.
+                let frame = frame.inner_margin(Margin { left: 6, right: 6, top: 18, bottom: 14 });
+                Panel::left("sidebar button").resizable(false).exact_size(48.0).show_separator_line(true).frame(frame).show_inside(ui, |ui| {
+                    if widgets::icon_button(ui, icon::MENU, "Show the sidebar (Ctrl+\\)", false).clicked() {
+                        actions.push(Action::Set("sidebar", "true".into()));
+                    }
+                });
+            }
+            return;
+        }
+        let panel = Panel::left("sidebar").resizable(false).exact_size(SIDEBAR).show_separator_line(true).frame(frame);
+        panel.show_inside(ui, |ui| self.sidebar_content(ui, actions));
+    }
+
+    /// Where the page begins that is not covered by the sidebar.
+    fn page_left(&self, ui: &Ui) -> f32 {
+        let is_there = !self.data.is_sidebar_hidden() || self.peek.is_some();
+        if is_there { SIDEBAR } else { ui.available_rect_before_wrap().left() }
+    }
+
+    /// A hidden sidebar comes out while the mouse is at the left edge of the window.
+    fn peek_sidebar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        const EDGE: f32 = 8.0;
+        const LINGER: f64 = 0.35;
+        if !self.data.is_sidebar_hidden() || !self.data.is_sidebar_hovered() {
+            self.peek = None;
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let (time, pointer, is_down) = ctx.input(|input| (input.time, input.pointer.hover_pos(), input.pointer.primary_down()));
+        let window = ctx.content_rect();
+        // Marking text up to the edge is not a wish for the sidebar. Carrying a note is.
+        let is_free = self.dialog.is_none() && (!is_down || self.list.is_carrying() || egui::DragAndDrop::has_any_payload(&ctx));
+        let is_at_edge = pointer.is_some_and(|pos| pos.x < window.left() + EDGE) && is_free;
+        let place = Rect::from_min_size(window.min, vec2(SIDEBAR, window.height()));
+        let is_inside = pointer.is_some_and(|pos| place.expand(12.0).contains(pos));
+        if is_at_edge || (self.peek.is_some() && (is_inside || egui::Popup::is_any_open(&ctx) || is_down)) {
+            if self.peek.is_none() {
+                ctx.request_repaint();
+            }
+            self.peek = Some(time + LINGER);
+        }
+        let Some(end) = self.peek else { return };
+        if time >= end {
+            self.peek = None;
+            ctx.request_repaint();
+            return;
+        }
+        if !is_inside {
+            ctx.request_repaint_after(Duration::from_secs_f64(end - time));
+        }
+        let c = colors(ui);
+        egui::Area::new(Id::new("peeking sidebar")).order(egui::Order::Middle).fixed_pos(place.min).constrain(false).show(&ctx, |ui| {
+            ui.set_clip_rect(place.expand2(vec2(1.0, 0.0)));
+            ui.interact(place, Id::new("under the sidebar"), Sense::click());
+            // A theme may have a panel to look through, but not over a page.
+            ui.painter().rect_filled(place, 0, c.raised);
+            ui.painter().rect_filled(place, 0, c.side);
+            ui.painter().vline(place.right(), place.y_range(), Stroke::new(1.0, c.line));
+            let inside = Rect::from_min_max(place.min + vec2(12.0, 18.0), place.max - vec2(12.0, 14.0));
+            self.sidebar_content(&mut ui.new_child(egui::UiBuilder::new().max_rect(inside)), actions);
+        });
+    }
+
+    fn sidebar_content(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let c = colors(ui);
+        {
             ui.spacing_mut().item_spacing.y = 3.0;
             let width = ui.available_width();
-            if button_sized(ui, Kind::Primary, Some(icon::ADD), "New note", Some(width)).clicked() {
-                actions.push(Action::NewNote);
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if button_sized(ui, Kind::Primary, Some(icon::ADD), "New note", Some(width - 40.0)).clicked() {
+                    actions.push(Action::NewNote);
+                }
+                let is_hidden = self.data.is_sidebar_hidden();
+                let (symbol, label) = if is_hidden { (icon::PIN, "Keep the sidebar open (Ctrl+\\)") } else { (icon::LEFT, "Hide the sidebar (Ctrl+\\)") };
+                if widgets::icon_button(ui, symbol, label, false).clicked() {
+                    actions.push(Action::Set("sidebar", is_hidden.to_string()));
+                }
+            });
             ui.add_space(12.0);
             let page = self.page;
             let is_notes = page == Page::Notes && self.list.tag.is_none();
@@ -548,9 +1009,25 @@ impl View {
                 1..=99 => self.data.unread.to_string(),
                 _ => "99+".into(),
             };
+            // From the bottom up, so that the list of tags gets what is left.
+            let mut bottom = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).layout(egui::Layout::bottom_up(egui::Align::Min)));
+            bottom.spacing_mut().item_spacing.y = 3.0;
+            if nav(&mut bottom, Mark::Symbol(icon::SETTINGS), "Settings", page == Page::Settings, "", false).clicked() {
+                actions.push(Action::Go(Page::Settings));
+            }
+            self.contents(&mut bottom, actions);
+            let rest = ui.available_rect_before_wrap().with_max_y(bottom.min_rect().top() - 6.0);
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(rest));
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (symbol, label, target, is_current, badge) in [
                 (icon::NOTE, "Notes", Page::Notes, is_notes, ""),
                 (icon::FOLDER, "Groups", Page::Groups, page == Page::Groups, ""),
+                (icon::PLAN, "Projects", Page::Projects, page == Page::Projects, ""),
+                (icon::GRAPH, "Knowledge", Page::Knowledge, page == Page::Knowledge, ""),
+                (icon::PLAY, "Automation", Page::Automation, page == Page::Automation, if crate::speech::recording().is_some() { "Recording" } else { "" }),
+                (icon::AI, "Assistant", Page::Assistant, page == Page::Assistant, ""),
+                (icon::CHART, "Insights", Page::Insights, page == Page::Insights, ""),
                 (icon::BELL, "Notifications", Page::Notifications, page == Page::Notifications, &unread),
                 (icon::TRASH, "Trash", Page::Trash, page == Page::Trash, ""),
             ] {
@@ -567,8 +1044,7 @@ impl View {
                 actions.push(Action::EditTag(None, NewFor::Nothing));
             }
 
-            let list_height = ui.available_height() - 50.0;
-            ScrollArea::vertical().max_height(list_height).auto_shrink([false, false]).show(ui, |ui| {
+            {
                 if self.data.tags.is_empty() {
                     ui.add_space(4.0);
                     ui.label(RichText::new("Tags group your notes and tasks, for example Work or Home.").font(text(13.0)).color(c.muted));
@@ -590,12 +1066,78 @@ impl View {
                     }
                     row.on_hover_text("Right-click to edit");
                 }
-            });
-            ui.add_space(6.0);
-            if nav(ui, Mark::Symbol(icon::SETTINGS), "Settings", page == Page::Settings, "", false).clicked() {
-                actions.push(Action::Go(Page::Settings));
             }
-        });
+            });
+        }
+    }
+
+    /// The headings of the open note, at the bottom of the sidebar.
+    fn contents(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let Some(editor) = &self.editor else { return };
+        let c = colors(ui);
+        let is_open = self.data.setting("contents") != Some("false");
+        let width = ui.available_width();
+        // The rest of the sidebar keeps enough space.
+        let most = (ui.available_height() - 200.0).max(60.0);
+        let drag = Id::new("contents height");
+        let height = ui.data_mut(|data| data.get_temp::<f32>(drag)).or_else(|| self.data.setting("contentsHeight")?.parse().ok()).unwrap_or(210.0);
+        let height = height.clamp(60.0, most.max(60.0));
+        ui.add_space(4.0);
+        if is_open {
+            let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+            let mut list = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+            ScrollArea::vertical().id_salt("contents").auto_shrink([false, false]).show(&mut list, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let (headings, current) = editor.headings(ui.ctx());
+                if headings.is_empty() {
+                    ui.add(egui::Label::new(RichText::new("Begin a line with # to make it a heading. It shows up here.").font(text(13.0)).color(c.muted)).wrap());
+                }
+                let top = headings.iter().map(|(level, ..)| *level).min().unwrap_or(1);
+                for (index, (level, line, title)) in headings.iter().enumerate() {
+                    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width() - 6.0, 28.0), Sense::click());
+                    describe(&response, WidgetType::Button, &format!("Go to {title}"));
+                    if current == Some(index) {
+                        ui.painter().rect_filled(rect, c.round(6), c.soft);
+                    } else if response.hovered() {
+                        ui.painter().rect_filled(rect, c.round(6), c.hover);
+                    }
+                    let left = rect.left() + 10.0 + (level - top).min(4) as f32 * 12.0;
+                    let font = if *level == top { bold(13.5) } else { text(13.5) };
+                    let galley = widgets::one_line(ui, title, font, c.text, rect.right() - left - 6.0);
+                    ui.painter().galley(pos2(left, rect.center().y - galley.size().y / 2.0), galley, c.text);
+                    if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        actions.push(Action::JumpTo(*line));
+                    }
+                }
+            });
+        }
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+        describe(&response, WidgetType::Button, "Contents");
+        if response.hovered() {
+            ui.painter().rect_filled(rect, c.round(7), c.hover);
+        }
+        ui.painter().text(rect.left_center() + vec2(12.0, 0.0), Align2::CENTER_CENTER, if is_open { icon::OPENED } else { icon::RIGHT }, symbols(10.0), c.muted);
+        ui.painter().text(rect.left_center() + vec2(24.0, 0.0), Align2::LEFT_CENTER, "Contents", bold(13.0), c.muted);
+        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            actions.push(Action::Set("contents", (!is_open).to_string()));
+        }
+        let edge = rect.top() - 4.0;
+        ui.painter().hline(rect.x_range(), edge, Stroke::new(1.0, c.line));
+        if is_open {
+            let grip = ui.interact(Rect::from_center_size(pos2(rect.center().x, edge), vec2(width, 9.0)), drag, Sense::drag());
+            describe(&grip, WidgetType::Slider, "Height of the contents");
+            if grip.dragged() || grip.hovered() {
+                ui.painter().hline(rect.x_range(), edge, Stroke::new(2.0, c.primary));
+            }
+            if grip.dragged() {
+                ui.data_mut(|data| data.insert_temp(drag, (height - grip.drag_delta().y).clamp(60.0, most)));
+            }
+            if grip.drag_stopped() {
+                ui.data_mut(|data| data.remove::<f32>(drag));
+                actions.push(Action::Set("contentsHeight", height.round().to_string()));
+            }
+            grip.on_hover_cursor(CursorIcon::ResizeVertical);
+        }
     }
 
     /// Files can be dropped anywhere on an open note.
@@ -619,8 +1161,13 @@ impl View {
 
     fn draw_snack(&mut self, ui: &Ui, actions: &mut Vec<Action>) {
         let time = ui.input(|input| input.time);
-        let Some(snack) = self.snack.take_if(|snack| snack.until <= time).map_or(self.snack.as_ref(), |_| None) else { return };
-        ui.ctx().request_repaint_after(Duration::from_secs_f64(snack.until - time));
+        let Some(snack) = &mut self.snack else { return };
+        let left = *snack.until.get_or_insert(time + SNACK_TIME) - time;
+        if left <= 0.0 {
+            self.snack = None;
+            return;
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs_f64(left));
         let c = colors(ui);
         let mut is_done = false;
         egui::Area::new(Id::new("snack")).order(Order::Tooltip).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -20.0)).show(ui.ctx(), |ui| {
@@ -666,9 +1213,110 @@ impl View {
             Action::NewNote => {
                 self.go(Page::Editor, store)?;
                 self.editor = Some(Editor::create(self.list.group.clone(), self.list.tag.clone()));
+                return self.load_for_editor(store);
+            }
+            Action::Back => {
+                // The list is where it was left.
+                let scroll = self.list.scroll();
+                let limit = self.list.limit;
+                self.go(self.return_to, store)?;
+                self.list.limit = limit;
+                self.list.scroll_to(scroll);
                 return Ok(());
             }
-            Action::Back => return self.go(self.return_to, store),
+            Action::Refresh => {}
+            Action::Both(first, second) => {
+                self.run(*first, store)?;
+                return self.run(*second, store);
+            }
+            Action::Say(text, undo) => {
+                self.say(text, undo.map(|undo| *undo));
+                return Ok(());
+            }
+            Action::Work(work) => {
+                self.host.push(Host::Work(work));
+                return Ok(());
+            }
+            Action::Do(change) => {
+                if let Some(text) = change.0(store)? {
+                    self.say(text, None);
+                }
+            }
+            Action::Select(id, to_there) => {
+                self.list.select(id, to_there);
+                return Ok(());
+            }
+            Action::SelectAll(all) => {
+                self.list.select_all(all);
+                return Ok(());
+            }
+            Action::Many(ids, what) => self.change_many(ids, what, store)?,
+            Action::RestoreMany(ids) => store.each(&ids, |store, id| store.restore(id, now()))?,
+            Action::ShowDetails(id) => {
+                self.data.names = store.names()?;
+                self.dialog = Some(Dialog::Details(Details::load(store, &id)?));
+                return Ok(());
+            }
+            Action::Connect(a, b, on) => store.set_link(&a, &b, on)?,
+            Action::OpenTitle(title) => match store.note_by_title(&title)? {
+                Some(id) => return self.open_note(&id, store),
+                None => {
+                    self.go(Page::Editor, store)?;
+                    self.editor = Some(Editor::create(self.list.group.clone(), None).titled(title));
+                    return self.load_for_editor(store);
+                }
+            },
+            Action::OpenLink(target) => {
+                if !target.starts_with("http://") && !target.starts_with("https://") && !std::path::Path::new(&target).is_file() {
+                    self.say("There is nothing at this address.", None);
+                } else {
+                    system::open_file(std::path::Path::new(&target))?;
+                }
+                return Ok(());
+            }
+            Action::AddTopic(name, kind) => {
+                store.save_topic("", &name, kind, &[])?;
+                self.say(format!("\"{name}\" is a topic now."), None);
+            }
+            Action::AddAlias(id, name) => {
+                if let Some(mut topic) = store.topics()?.into_iter().find(|topic| topic.id == id) {
+                    topic.aliases.push(name.clone());
+                    store.save_topic(&topic.id, &topic.name, &topic.kind, &topic.aliases)?;
+                    self.say(format!("\"{name}\" now also means {}.", topic.name), None);
+                }
+            }
+            Action::ShowTopic(id) => {
+                self.go(Page::Knowledge, store)?;
+                self.mind.iter_mut().for_each(|mind| mind.show_topic(id.clone()));
+                return Ok(());
+            }
+            Action::AskAbout(id) => {
+                self.go(Page::Assistant, store)?;
+                if let Some(page) = self.part.as_mut().and_then(|(_, part)| part.as_any().downcast_mut::<assistant::Assistant>()) {
+                    page.about(id);
+                }
+                return Ok(());
+            }
+            Action::AddSource(note, target) => {
+                let is_link = target.starts_with("http://") || target.starts_with("https://");
+                store.add_source(&note, if is_link { "link" } else { "document" }, &target, &target, now())?;
+            }
+            Action::DeleteSource(id) => store.delete_source(&id)?,
+            Action::JumpTo(line) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.jump_to(line);
+                }
+                return Ok(());
+            }
+            Action::Capture | Action::PastePicture => {
+                if let Some(editor) = &mut self.editor {
+                    // The file belongs to a stored note.
+                    editor.save(store, true)?;
+                    let note = editor.id().to_owned();
+                    self.host.push(if matches!(action, Action::Capture) { Host::Capture { note } } else { Host::PastePicture { note } });
+                }
+                return Ok(());
+            }
             Action::Search => self.list.reset_view(),
             Action::Sort(field, ascending) => {
                 store.set_setting("sortBy", cards::sort_key(field))?;
@@ -697,13 +1345,15 @@ impl View {
             Action::GroupTags(id, tags) => store.set_group_tags(&id, tags)?,
             Action::DropOnTag(dragged, tag) => {
                 match dragged {
-                    Dragged::Note { id, .. } => store.toggle_tag_note(&tag.id, &id, true)?,
+                    Dragged::Notes { ids, .. } => store.each(&ids, |store, id| store.toggle_tag_note(&tag.id, id, true))?,
                     Dragged::Group { id, .. } => store.toggle_tag_group(&tag.id, &id, true)?,
                 }
                 self.say(format!("Added tag \"{}\".", tag.name), None);
             }
-            Action::MoveToGroup(note, group) => {
-                store.set_note_group(&note, group.as_ref().map(|group| group.id.as_str()), now())?;
+            Action::MoveToGroup(notes, group) => {
+                let target = group.as_ref().map(|group| group.id.as_str());
+                store.each(&notes, |store, note| store.set_note_group(note, target, now()))?;
+                self.list.select_all(false);
                 self.say(group.map_or("Removed from group.".into(), |group| format!("Added to \"{}\".", group.name)), None);
             }
             Action::Ask(confirm) => {
@@ -716,8 +1366,8 @@ impl View {
                 self.dialog = Some(Dialog::Tag(TagForm::new(tag, new_for, notes, self.data.tags.len())));
                 return Ok(());
             }
-            Action::EditGroup(group, note) => {
-                self.dialog = Some(Dialog::Group(GroupForm::new(group, note, self.list.tag.clone())));
+            Action::EditGroup(group, notes) => {
+                self.dialog = Some(Dialog::Group(GroupForm::new(group, notes, self.list.tag.clone())));
                 return Ok(());
             }
             Action::TagNote { tag, note, on } => {
@@ -821,7 +1471,7 @@ impl View {
         self.dialog = None;
         match new_for {
             NewFor::Nothing => Ok(()),
-            NewFor::Note(note) => store.toggle_tag_note(&id, &note, true),
+            NewFor::Notes(notes) => store.each(&notes, |store, note| store.toggle_tag_note(&id, note, true)),
             NewFor::Group(group) => store.toggle_tag_group(&id, &group, true),
             NewFor::OpenNote => {
                 if let Some(editor) = &mut self.editor {
@@ -843,12 +1493,22 @@ impl View {
                 return Ok(());
             }
         };
-        let note = form.note.take();
+        let notes = std::mem::take(&mut form.notes);
         self.dialog = None;
-        match note {
-            Some(note) => self.run(Action::MoveToGroup(note, Some(group)), store),
-            None => Ok(()),
+        if notes.is_empty() { Ok(()) } else { self.run(Action::MoveToGroup(notes, Some(group)), store) }
+    }
+
+    fn change_many(&mut self, ids: Vec<String>, what: Many, store: &mut Store) -> Result<()> {
+        match what {
+            Many::Pin(on) => store.each(&ids, |store, id| store.set_pinned(id, on, now()))?,
+            Many::Tag(tag, on) => store.each(&ids, |store, id| store.toggle_tag_note(&tag.id, id, on))?,
+            Many::Trash => {
+                store.each(&ids, |store, id| store.move_to_trash(id, now()))?;
+                self.list.select_all(false);
+                self.say(format!("Moved {} to the trash.", widgets::count(ids.len(), "note")), Some(Action::RestoreMany(ids)));
+            }
         }
+        Ok(())
     }
 }
 
@@ -890,7 +1550,23 @@ fn nav(ui: &mut Ui, mark: Mark, label: &str, is_current: bool, badge: &str, is_l
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// The notes and tasks a text is found in.
-fn matches(note: &Note, keywords: &str) -> bool {
-    note.title.to_lowercase().contains(keywords) || note.body.iter().any(|block| block.text.to_lowercase().contains(keywords))
+impl Page {
+    fn name(self) -> &'static str {
+        match self {
+            Page::Notes => "notes",
+            Page::Groups => "groups",
+            Page::Editor => "editor",
+            Page::Knowledge => "knowledge",
+            Page::Projects => "projects",
+            Page::Automation => "automation",
+            Page::Assistant => "assistant",
+            Page::Insights => "insights",
+            Page::Notifications => "notifications",
+            Page::Trash => "trash",
+            Page::Settings => "settings",
+        }
+    }
 }
+
+/// Every page that can be opened on its own.
+const PAGES: [Page; 10] = [Page::Assistant, Page::Insights, Page::Automation, Page::Notes, Page::Groups, Page::Projects, Page::Knowledge, Page::Notifications, Page::Trash, Page::Settings];

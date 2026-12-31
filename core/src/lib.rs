@@ -1,10 +1,24 @@
 //! Everything the app remembers, and the rules around it.
 
+mod art;
+mod change;
+mod data;
+mod flow;
+mod know;
 mod model;
+mod plan;
 mod store;
+mod table;
 
+pub use art::*;
+pub use change::{is_question, Ran};
+pub use data::*;
+pub use flow::*;
+pub use know::*;
 pub use model::*;
+pub use plan::*;
 pub use store::Store;
+pub use table::*;
 
 use std::fmt;
 

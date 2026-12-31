@@ -2,19 +2,21 @@
 
 use std::collections::HashMap;
 
+use egui::scroll_area::ScrollSource;
 use egui::text::TextFormat;
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, DragAndDrop, Galley, Id, LayerId, Layout, Order, Rect,
-    Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetType,
+    PointerButton, Pos2, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetType,
 };
 use std::sync::Arc;
+use serde_json::{json, Value};
 use task_core::{BlockKind, Group, Note, Priority, Query, Result, SortField, Store, Tag};
 
 use super::dialogs::Confirm;
 use super::theme::{bold, colors, icon, mix, symbols, tag_color, text, Colors};
 use super::time::{ago, at, due, now};
 use super::widgets::*;
-use super::{Action, Data, NewFor};
+use super::{Action, Data, Many, NewFor};
 
 const PAGE_SIZE: usize = 60;
 const GAP: f32 = 16.0;
@@ -68,7 +70,7 @@ const DUE: [(Due, &str); 6] = [
 /// What is being dragged onto a tag.
 #[derive(Clone, Debug)]
 pub enum Dragged {
-    Note { id: String, label: String },
+    Notes { ids: Vec<String>, label: String },
     Group { id: String, label: String },
 }
 
@@ -81,18 +83,48 @@ pub struct List {
     group_keywords: String,
     priority: Option<Priority>,
     due: Option<Due>,
-    limit: usize,
+    pub limit: usize,
     notes: Vec<Note>,
+    /// Notes to do something with at once.
+    pub selected: Vec<String>,
+    /// Where a selection with Shift starts.
+    anchor: Option<String>,
     groups: Vec<Group>,
     previews: HashMap<String, Vec<String>>,
     /// Changes whenever the notes do. Heights of cards are measured once per version and width.
     version: u64,
     heights: Vec<f32>,
     measured: (u64, u32),
-    scroll_to_top: bool,
+    scroll: f32,
+    scroll_to: Option<f32>,
+    /// Where the page begins, next to the sidebar.
+    pub left: f32,
+    /// The mouse went down here, and this frame is being pulled.
+    pressed: Option<Pressed>,
+    frame: Option<Selecting>,
+}
+
+struct Pressed {
+    at: Pos2,
+    /// The note under the mouse. Next to the page it is carried, to drop it on a tag.
+    note: Option<(String, String)>,
+}
+
+/// A frame that selects what it touches. Its corner stays with the notes when they scroll.
+struct Selecting {
+    from: Vec2,
+    note: Option<(String, String)>,
+    /// What was selected before, and whether that stays.
+    before: Vec<String>,
+    is_more: bool,
 }
 
 impl List {
+    /// The mouse holds a note that may be on its way to a tag.
+    pub fn is_carrying(&self) -> bool {
+        self.frame.as_ref().is_some_and(|frame| frame.note.is_some())
+    }
+
     pub fn load(&mut self, store: &Store, data: &Data, is_groups: bool) -> Result<()> {
         self.version += 1;
         self.limit = self.limit.max(PAGE_SIZE);
@@ -132,6 +164,8 @@ impl List {
                 query.ungrouped_only = self.tag.is_none() && !self.is_filtered();
             }
             self.notes = store.search(&query)?;
+            let notes = &self.notes;
+            self.selected.retain(|id| notes.iter().any(|note| note.id == *id));
             if let Some(tag) = self.tag.as_ref().filter(|_| !is_groups && self.priority.is_none() && self.due.is_none()) {
                 let keywords = self.keywords.trim().to_lowercase();
                 let has_tag = |group: &&Group| group.tag_ids.contains(tag) && group.name.to_lowercase().contains(&keywords);
@@ -161,7 +195,61 @@ impl List {
     /// Back to the top with the first notes.
     pub fn reset_view(&mut self) {
         self.limit = PAGE_SIZE;
-        self.scroll_to_top = true;
+        self.scroll_to = Some(0.0);
+        self.select_all(false);
+    }
+
+    pub fn scroll(&self) -> f32 {
+        self.scroll_to.unwrap_or(self.scroll)
+    }
+
+    pub fn scroll_to(&mut self, offset: f32) {
+        self.scroll_to = Some(offset);
+    }
+
+    pub fn select_all(&mut self, all: bool) {
+        self.anchor = None;
+        self.selected = if all { self.notes.iter().map(|note| note.id.clone()).collect() } else { Vec::new() };
+    }
+
+    pub fn select(&mut self, id: String, to_there: bool) {
+        let place = |id: &str| self.notes.iter().position(|note| note.id == id);
+        if let (true, Some(from), Some(to)) = (to_there, self.anchor.as_deref().and_then(place), place(&id)) {
+            for note in &self.notes[from.min(to)..=from.max(to)] {
+                if !self.selected.contains(&note.id) {
+                    self.selected.push(note.id.clone());
+                }
+            }
+            return;
+        }
+        match self.selected.iter().position(|other| *other == id) {
+            Some(index) => drop(self.selected.remove(index)),
+            None => self.selected.push(id.clone()),
+        }
+        self.anchor = Some(id);
+    }
+
+    pub fn session(&self) -> Value {
+        json!({
+            "tag": self.tag, "group": self.group, "keywords": self.keywords, "groupKeywords": self.group_keywords,
+            "priority": self.priority, "due": self.due.and_then(|due| DUE.iter().position(|other| other.0 == due)),
+            "limit": self.limit, "scroll": self.scroll(),
+        })
+    }
+
+    /// Shows all notes with these words.
+    pub fn search(&mut self, words: String) {
+        (self.tag, self.group, self.keywords) = (None, None, words);
+    }
+
+    pub fn restore(&mut self, session: &Value) {
+        let text = |key: &str| session[key].as_str().map(str::to_owned);
+        (self.tag, self.group) = (text("tag"), text("group"));
+        self.keywords = text("keywords").unwrap_or_default();
+        self.group_keywords = text("groupKeywords").unwrap_or_default();
+        self.priority = serde_json::from_value(session["priority"].clone()).ok().flatten();
+        self.due = session["due"].as_u64().and_then(|index| DUE.get(index as usize)).map(|due| due.0);
+        self.scroll_to = session["scroll"].as_f64().map(|offset| offset as f32);
     }
 
     pub fn set_checked(&mut self, note: &str, index: usize, checked: bool) {
@@ -221,7 +309,7 @@ pub fn groups_page(ui: &mut Ui, list: &mut List, data: &Data, actions: &mut Vec<
         empty(ui, icon::FOLDER, "No groups yet", "Groups organize related notes together.");
         ui.vertical_centered(|ui| {
             if button(ui, Kind::Primary, Some(icon::ADD), "New group").clicked() {
-                actions.push(Action::EditGroup(None, None));
+                actions.push(Action::EditGroup(None, Vec::new()));
             }
         });
     });
@@ -238,6 +326,7 @@ pub fn trash_page(ui: &mut Ui, list: &mut List, data: &Data, actions: &mut Vec<A
                     text: format!("{} and all their files will be gone for good.", count(list.notes.len(), "note")),
                     button: "Empty trash",
                     action: Action::EmptyTrash,
+                    other: None,
                 })));
             }
         });
@@ -272,6 +361,9 @@ enum Tools<'a> {
 
 /// Title, search and buttons share one row, which leaves the rest of the page to the cards.
 fn header(ui: &mut Ui, list: &mut List, data: &Data, title: &str, count: usize, tools: Tools, actions: &mut Vec<Action>) {
+    if !list.selected.is_empty() {
+        return selection_bar(ui, list, data, actions);
+    }
     let is_groups = matches!(tools, Tools::Groups);
     // Then the search gets a row of its own.
     let is_narrow = ui.available_width() < 580.0;
@@ -285,12 +377,12 @@ fn header(ui: &mut Ui, list: &mut List, data: &Data, title: &str, count: usize, 
             match tools {
                 Tools::Groups => {
                     if button(ui, Kind::Plain, Some(icon::ADD), "New group").clicked() {
-                        actions.push(Action::EditGroup(None, None));
+                        actions.push(Action::EditGroup(None, Vec::new()));
                     }
                 }
                 Tools::OpenGroup(group) => {
                     if icon_button(ui, icon::EDIT, "Edit group", false).clicked() {
-                        actions.push(Action::EditGroup(Some(group.clone()), None));
+                        actions.push(Action::EditGroup(Some(group.clone()), Vec::new()));
                     }
                 }
                 Tools::Notes => {}
@@ -308,6 +400,75 @@ fn header(ui: &mut Ui, list: &mut List, data: &Data, title: &str, count: usize, 
         search(ui, list, is_groups, ui.available_width() - SCROLL_BAR, actions);
     }
     ui.add_space(10.0);
+}
+
+/// In place of the title while notes are selected.
+fn selection_bar(ui: &mut Ui, list: &List, data: &Data, actions: &mut Vec<Action>) {
+    let c = colors(ui);
+    let ids = || list.selected.clone();
+    let chosen: Vec<&Note> = list.notes.iter().filter(|note| list.selected.contains(&note.id)).collect();
+    let is_narrow = ui.available_width() < 640.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if icon_button(ui, icon::CLOSE, "Select nothing (Esc)", false).clicked() {
+            actions.push(Action::SelectAll(false));
+        }
+        let title = one_line(ui, &format!("{} selected", list.selected.len()), bold(18.0), c.text, 220.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(title.size().x + 8.0, 38.0), Sense::hover());
+        ui.painter().galley(pos2(rect.left(), rect.center().y - title.size().y / 2.0), title, c.text);
+        if list.selected.len() < list.notes.len() && button(ui, Kind::Plain, None, "Select all").on_hover_text("Ctrl+A").clicked() {
+            actions.push(Action::SelectAll(true));
+        }
+        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(SCROLL_BAR);
+            let label = |label| if is_narrow { "" } else { label };
+            let tool = |ui: &mut Ui, kind, symbol, name| {
+                if is_narrow { icon_button(ui, symbol, name, false) } else { button(ui, kind, Some(symbol), label(name)) }
+            };
+            if tool(ui, Kind::Danger, icon::TRASH, "Delete").clicked() {
+                actions.push(Action::Many(ids(), Many::Trash));
+            }
+            let is_pinned = chosen.iter().all(|note| note.is_pinned);
+            if tool(ui, Kind::Plain, icon::PIN, if is_pinned { "Unpin" } else { "Pin" }).clicked() {
+                actions.push(Action::Many(ids(), Many::Pin(!is_pinned)));
+            }
+            menu(&tool(ui, Kind::Plain, icon::TAG, "Tags"), |ui| {
+                for tag in &data.tags {
+                    let is_on = chosen.iter().all(|note| note.tag_ids.contains(&tag.id));
+                    if menu_choice(ui, Some(Mark::tag(tag)), &tag.name, is_on, false) {
+                        actions.push(Action::Many(ids(), Many::Tag(tag.clone(), !is_on)));
+                    }
+                }
+                if menu_item(ui, icon::ADD, "New tag") {
+                    actions.push(Action::EditTag(None, NewFor::Notes(ids())));
+                }
+            });
+            menu(&tool(ui, Kind::Plain, icon::FOLDER, "Group"), |ui| {
+                group_choices(ui, data, &chosen, actions);
+            });
+        });
+    });
+    ui.add_space(10.0);
+}
+
+/// The rows of a menu that puts notes into a group.
+fn group_choices(ui: &mut Ui, data: &Data, notes: &[&Note], actions: &mut Vec<Action>) {
+    let ids = || notes.iter().map(|note| note.id.clone()).collect::<Vec<_>>();
+    for group in &data.groups {
+        let is_in = notes.iter().all(|note| note.group_id.as_ref() == Some(&group.id));
+        if menu_choice(ui, Some(Mark::Symbol(icon::FOLDER)), &group.name, is_in, true) {
+            actions.push(Action::MoveToGroup(ids(), (!is_in).then(|| group.clone())));
+        }
+    }
+    if !data.groups.is_empty() {
+        ui.separator();
+    }
+    if notes.iter().any(|note| note.group_id.is_some()) && menu_danger(ui, icon::CLOSE, "Remove from group") {
+        actions.push(Action::MoveToGroup(ids(), None));
+    }
+    if menu_item(ui, icon::ADD, "New group") {
+        actions.push(Action::EditGroup(None, ids()));
+    }
 }
 
 fn search(ui: &mut Ui, list: &mut List, is_groups: bool, width: f32, actions: &mut Vec<Action>) {
@@ -374,15 +535,28 @@ fn filter_button(ui: &mut Ui, list: &mut List, actions: &mut Vec<Action>) {
 }
 
 fn results(ui: &mut Ui, list: &mut List, content: impl FnOnce(&mut Ui, &mut List)) {
-    let mut area = ScrollArea::vertical().auto_shrink([false, false]);
-    if std::mem::take(&mut list.scroll_to_top) {
-        area = area.vertical_scroll_offset(0.0);
+    // The free space between and around the cards, down to the edges of the page.
+    let mut free = ui.available_rect_before_wrap();
+    free.min.x -= 26.0;
+    let back = ui.interact(free, Id::new("between the notes"), Sense::click_and_drag());
+    if back.clicked() && !ui.input(|input| input.modifiers.command || input.modifiers.shift) {
+        list.selected.clear();
     }
-    area.show(ui, |ui| {
+    if back.drag_started_by(PointerButton::Primary) {
+        list.pressed = ui.input(|input| input.pointer.press_origin()).map(|at| Pressed { at, note: None });
+    }
+    // Pulling the page selects, so only the wheel and the bar scroll.
+    let source = ScrollSource { drag: false, ..ScrollSource::ALL };
+    let mut area = ScrollArea::vertical().auto_shrink([false, false]).scroll_source(source);
+    if let Some(offset) = list.scroll_to.take() {
+        area = area.vertical_scroll_offset(offset);
+    }
+    let output = area.show(ui, |ui| {
         ui.set_max_width(ui.available_width() - SCROLL_BAR);
         content(ui, list);
         ui.add_space(20.0);
     });
+    list.scroll = output.state.offset.y;
 }
 
 fn nothing(ui: &mut Ui, is_filtered: bool, title: &str, hint: &str, actions: &mut Vec<Action>) {
@@ -412,7 +586,10 @@ fn notes_grid(ui: &mut Ui, list: &mut List, data: &Data, in_trash: bool, actions
     let width = ui.available_width();
     let columns = (((width + GAP) / (260.0 + GAP)) as usize).clamp(1, 5);
     let card_width = (width - GAP * (columns - 1) as f32) / columns as f32;
-    let card = |note, is_in_group| Card { note, data, in_trash, is_in_group };
+    let top = ui.min_rect().min;
+    let mut places: Vec<(usize, Rect)> = Vec::new();
+    let selected = std::mem::take(&mut list.selected);
+    let card = |note, is_in_group| Card { note, data, in_trash, is_in_group, selected: &selected };
     let is_in_group = list.group.is_some();
     let shown = list.notes.len().min(list.limit);
 
@@ -443,11 +620,20 @@ fn notes_grid(ui: &mut Ui, list: &mut List, data: &Data, in_trash: bool, actions
             let corner = origin + vec2(column as f32 * (card_width + GAP), bottoms[column]);
             let rect = Rect::from_min_size(corner, vec2(card_width, list.heights[index]));
             bottoms[column] += rect.height() + GAP;
+            places.push((index, rect));
             if ui.is_rect_visible(rect) {
-                card(&list.notes[index], is_in_group).show(ui, rect, actions);
+                let is_pulled = card(&list.notes[index], is_in_group).show(ui, rect, actions);
+                if let Some(at) = ui.input(|input| input.pointer.press_origin()).filter(|_| is_pulled) {
+                    let note = &list.notes[index];
+                    list.pressed = Some(Pressed { at, note: Some((note.id.clone(), title_or_untitled(&note.title).to_owned())) });
+                }
             }
         }
         ui.allocate_space(vec2(width, bottoms.into_iter().fold(0.0, f32::max)));
+    }
+    list.selected = selected;
+    if !in_trash {
+        select_in_frame(ui, list, top, &places);
     }
     if shown < list.notes.len() {
         ui.vertical_centered(|ui| {
@@ -458,12 +644,55 @@ fn notes_grid(ui: &mut Ui, list: &mut List, data: &Data, in_trash: bool, actions
     }
 }
 
+fn select_in_frame(ui: &mut Ui, list: &mut List, top: Pos2, places: &[(usize, Rect)]) {
+    if let Some(Pressed { at, note }) = list.pressed.take() {
+        let is_more = ui.input(|input| input.modifiers.command || input.modifiers.shift);
+        list.frame = Some(Selecting { from: at - top, note, before: list.selected.clone(), is_more });
+    }
+    let Some(frame) = &list.frame else { return };
+    let (pointer, is_down, step) = ui.input(|input| (input.pointer.interact_pos(), input.pointer.primary_down(), input.stable_dt.min(0.05)));
+    let Some(pointer) = pointer else { return };
+    // Over the sidebar the note is on its way to a tag.
+    let carried = frame.note.as_ref().filter(|_| pointer.x < list.left);
+    if let Some((id, label)) = carried {
+        DragAndDrop::set_payload(ui.ctx(), Dragged::Notes { ids: vec![id.clone()], label: label.clone() });
+        list.selected.clone_from(&frame.before);
+    } else if is_down {
+        if frame.note.is_some() {
+            DragAndDrop::clear_payload(ui.ctx());
+        }
+        let c = colors(ui);
+        let rect = Rect::from_two_pos(top + frame.from, pointer);
+        list.selected = if frame.is_more { frame.before.clone() } else { Vec::new() };
+        for (index, _) in places.iter().filter(|(_, place)| place.intersects(rect)) {
+            let id = &list.notes[*index].id;
+            if !list.selected.contains(id) {
+                list.selected.push(id.clone());
+            }
+        }
+        let painter = ui.ctx().layer_painter(LayerId::new(Order::Middle, Id::new("selecting frame"))).with_clip_rect(ui.clip_rect().with_min_x(list.left));
+        painter.rect(rect, 3, c.primary.gamma_multiply(0.12), Stroke::new(1.0, c.primary), StrokeKind::Inside);
+        // Near the edges the page moves along.
+        let view = ui.clip_rect();
+        let over = (pointer.y - view.bottom() + 30.0).max(0.0) - (view.top() + 30.0 - pointer.y).max(0.0);
+        if over != 0.0 {
+            ui.scroll_with_delta_animation(vec2(0.0, -over.clamp(-60.0, 60.0) * 16.0 * step), egui::style::ScrollAnimation::none());
+            ui.ctx().request_repaint();
+        }
+    }
+    if !is_down {
+        list.anchor = list.selected.last().cloned();
+        list.frame = None;
+    }
+}
+
 struct Card<'a> {
     note: &'a Note,
     data: &'a Data,
     in_trash: bool,
     /// The page already says which group it is.
     is_in_group: bool,
+    selected: &'a [String],
 }
 
 struct CardLayout {
@@ -489,7 +718,19 @@ impl Card<'_> {
         let rows: Vec<_> = filled()
             .take(MAX_BLOCKS)
             .map(|(index, block)| {
-                let start: String = block.text.trim_end().chars().take(600).collect();
+                if !block.is_written() {
+                    let name = match block.kind {
+                        BlockKind::Drawing => "Drawing".to_owned(),
+                        BlockKind::Mindmap => format!("Mind map: {}", block.plain().lines().next().unwrap_or_default()),
+                        BlockKind::Table => format!("Table: {}", block.plain().lines().next().unwrap_or_default()),
+                        _ => "Another note".to_owned(),
+                    };
+                    return (None, lines(ui, &name, TextFormat::simple(text(13.5), c.muted), inner, 1));
+                }
+                let mut start: String = block.text.trim_end().chars().take(600).collect();
+                if let Some(amount) = block.cells.first().filter(|amount| !amount.is_empty()) {
+                    start += &format!("  ×  {amount}");
+                }
                 let mut format = TextFormat::simple(text(14.0), c.text);
                 if block.kind == BlockKind::Text {
                     return (None, lines(ui, &start, format, inner, 7));
@@ -562,7 +803,8 @@ impl Card<'_> {
         (chips, height)
     }
 
-    fn show(&self, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>) {
+    /// Returns whether somebody began to pull it, and it is not one of the selected notes.
+    fn show(&self, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>) -> bool {
         let c = colors(ui);
         let note = self.note;
         let id = Id::new(("note", &note.id));
@@ -570,7 +812,11 @@ impl Card<'_> {
         let sense = if self.in_trash { Sense::hover() } else { Sense::click_and_drag() };
         let response = ui.interact(rect, id, sense);
         describe(&response, WidgetType::Button, title_or_untitled(&note.title));
-        paint_card(ui, rect, &response, c.card, &c);
+        let is_selected = self.selected.contains(&note.id);
+        paint_card(ui, rect, &response, if is_selected { mix(c.raised, c.primary, 0.12) } else { c.card }, &c);
+        if is_selected {
+            ui.painter().rect_stroke(rect, c.round(12), Stroke::new(2.0, c.primary), StrokeKind::Inside);
+        }
 
         let left = rect.left() + PADDING;
         let mut y = rect.top() + PADDING;
@@ -609,11 +855,10 @@ impl Card<'_> {
 
         // The last row: when it was edited, finished tasks and the menu.
         let middle = rect.bottom() - 8.0 - 15.0;
-        let tasks = note.body.iter().filter(|block| block.kind == BlockKind::Checklist);
-        let done = tasks.clone().filter(|block| block.checked).count();
+        let (done, tasks) = note.body.iter().map(|block| block.checks()).fold((0, 0), |all, one| (all.0 + one.0, all.1 + one.1));
         let mut foot = ago(note.edited_at);
-        if tasks.clone().next().is_some() {
-            foot += &format!("  ·  {done}/{} done", tasks.count());
+        if tasks > 0 {
+            foot += &format!("  ·  {done}/{tasks} done");
         }
         ui.painter().text(pos2(left, middle), Align2::LEFT_CENTER, foot, text(13.0), c.muted);
 
@@ -629,18 +874,38 @@ impl Card<'_> {
                     text: format!("{name} and its files will be gone for good."),
                     button: "Delete",
                     action: Action::DeleteNote(note.id.clone()),
+                    other: None,
                 })));
             }
-            return;
+            return false;
         }
         let more = icon_button_at(ui, place(26.0), id.with("more"), icon::MORE, "More");
         menu(&more, |ui| self.menu(ui, actions));
         context_menu(&response, |ui| self.menu(ui, actions));
-        if response.clicked() {
-            actions.push(Action::Edit(note.id.clone()));
+        // The check box sits on the corner, where it is in the way of nothing.
+        let is_over = ui.rect_contains_pointer(rect.expand(12.0)) && DragAndDrop::payload::<Dragged>(ui.ctx()).is_none();
+        if is_over || !self.selected.is_empty() {
+            let place = Rect::from_center_size(rect.min + Vec2::splat(4.0), Vec2::splat(20.0));
+            ui.painter().rect_filled(place, c.round(5).min(5), c.raised);
+            let check = check_at(ui, place, id.with("select"), is_selected, &format!("Select {}", title_or_untitled(&note.title)));
+            if check.clicked() {
+                actions.push(Action::Select(note.id.clone(), ui.input(|input| input.modifiers.shift)));
+            }
         }
-        let label = title_or_untitled(&note.title).to_owned();
-        response.dnd_set_drag_payload(Dragged::Note { id: note.id.clone(), label });
+        if response.clicked() {
+            let modifiers = ui.input(|input| input.modifiers);
+            if modifiers.command || modifiers.shift || !self.selected.is_empty() {
+                actions.push(Action::Select(note.id.clone(), modifiers.shift));
+            } else {
+                actions.push(Action::Edit(note.id.clone()));
+            }
+        }
+        // A selected card takes the others along.
+        if is_selected {
+            let label = if self.selected.len() > 1 { count(self.selected.len(), "note") } else { title_or_untitled(&note.title).to_owned() };
+            response.dnd_set_drag_payload(Dragged::Notes { ids: self.selected.to_vec(), label });
+        }
+        !is_selected && response.drag_started_by(PointerButton::Primary)
     }
 
     fn menu(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -648,30 +913,22 @@ impl Card<'_> {
         if menu_item(ui, icon::EDIT, "Open") {
             actions.push(Action::Edit(id.clone()));
         }
+        if menu_item(ui, icon::INFO, "Details") {
+            actions.push(Action::ShowDetails(id.clone()));
+        }
+        if menu_item(ui, icon::CHECK, "Select") {
+            actions.push(Action::Select(id.clone(), false));
+        }
         submenu(ui, icon::TAG, "Tags", |ui| {
             if let Some(tags) = tag_choices(ui, &self.data.tags, &self.note.tag_ids) {
                 actions.push(Action::NoteTags(id.clone(), tags));
             }
             if menu_item(ui, icon::ADD, "New tag") {
-                actions.push(Action::EditTag(None, NewFor::Note(id.clone())));
+                actions.push(Action::EditTag(None, NewFor::Notes(vec![id.clone()])));
             }
         });
         submenu(ui, icon::FOLDER, "Group", |ui| {
-            for group in &self.data.groups {
-                let is_in = self.note.group_id.as_ref() == Some(&group.id);
-                if menu_choice(ui, Some(Mark::Symbol(icon::FOLDER)), &group.name, is_in, true) {
-                    actions.push(Action::MoveToGroup(id.clone(), (!is_in).then(|| group.clone())));
-                }
-            }
-            if !self.data.groups.is_empty() {
-                ui.separator();
-            }
-            if self.note.group_id.is_some() && menu_danger(ui, icon::CLOSE, "Remove from group") {
-                actions.push(Action::MoveToGroup(id.clone(), None));
-            }
-            if menu_item(ui, icon::ADD, "New group") {
-                actions.push(Action::EditGroup(None, Some(id.clone())));
-            }
+            group_choices(ui, self.data, &[self.note], actions);
         });
         if menu_item(ui, icon::PIN, if self.note.is_pinned { "Unpin" } else { "Pin to top" }) {
             actions.push(Action::Pin(id.clone(), !self.note.is_pinned));
@@ -818,7 +1075,7 @@ fn group_menu(ui: &mut Ui, group: &Group, data: &Data, actions: &mut Vec<Action>
         }
     });
     if menu_item(ui, icon::EDIT, "Rename") {
-        actions.push(Action::EditGroup(Some(group.clone()), None));
+        actions.push(Action::EditGroup(Some(group.clone()), Vec::new()));
     }
     ui.separator();
     if menu_danger(ui, icon::TRASH, "Delete group") {
@@ -832,7 +1089,7 @@ pub fn draw_dragged(ui: &Ui) {
     let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) else { return };
     let c = colors(ui);
     let (symbol, label) = match &*dragged {
-        Dragged::Note { label, .. } => (icon::NOTE, label),
+        Dragged::Notes { label, .. } => (icon::NOTE, label),
         Dragged::Group { label, .. } => (icon::FOLDER, label),
     };
     let label = one_line(ui, label, text(13.5), c.on_soft, 200.0);

@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
 use std::fs;
@@ -7,13 +8,14 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
 use crate::{
-    fail, Attachment, Block, Group, Millis, Note, NoteInput, Notification, NotificationKind, Priority, Query, Result,
-    SortField, Tag,
+    fail, Attachment, Block, Group, Happened, Millis, Note, NoteInput, Notification, NotificationKind, Priority, Query, Result,
+    SortField, Tag, What,
 };
 
 const MAX_TITLE: usize = 500;
 const MAX_BLOCKS: usize = 10_000;
 const MAX_BLOCK_TEXT: usize = 1_000_000;
+const MAX_ART: usize = 32_000_000;
 const MAX_TAG_NAME: usize = 50;
 const MAX_GROUP_NAME: usize = 100;
 
@@ -77,15 +79,166 @@ CREATE TABLE group_tags (
     PRIMARY KEY (group_id, tag_id)
 );
 CREATE INDEX group_tags_by_tag ON group_tags(tag_id);
+", "
+-- Relations somebody made by hand. The ones in the text are found by reading it.
+CREATE TABLE links (
+    a TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    b TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    PRIMARY KEY (a, b)
+);
+CREATE TABLE topics (
+    id      TEXT PRIMARY KEY,
+    name    TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    aliases TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE sources (
+    id         TEXT PRIMARY KEY,
+    note_id    TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,
+    target     TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX sources_by_note ON sources(note_id);
+CREATE TABLE projects (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    -- Days since 1970 in local time, like all days of projects.
+    start      INTEGER NOT NULL,
+    deadline   INTEGER,
+    hours      REAL NOT NULL DEFAULT 6,
+    weekends   INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE project_items (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    note_id    TEXT REFERENCES notes(id) ON DELETE CASCADE,
+    group_id   TEXT REFERENCES groups(id) ON DELETE CASCADE,
+    UNIQUE (project_id, note_id),
+    UNIQUE (project_id, group_id)
+);
+CREATE TABLE tasks (
+    id         TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    note_id    TEXT REFERENCES notes(id) ON DELETE SET NULL,
+    title      TEXT NOT NULL,
+    hours      REAL NOT NULL DEFAULT 2,
+    weight     REAL NOT NULL DEFAULT 1,
+    progress   INTEGER NOT NULL DEFAULT 0,
+    deadline   INTEGER,
+    needs      TEXT NOT NULL DEFAULT '[]',
+    position   INTEGER NOT NULL,
+    done_at    INTEGER,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX tasks_by_project ON tasks(project_id);
+CREATE TABLE milestones (
+    id         TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name       TEXT NOT NULL,
+    due        INTEGER NOT NULL,
+    done_at    INTEGER
+);
+-- Saved schedules: the original plan ('baseline') and what-if variants ('scenario').
+CREATE TABLE plans (
+    id         TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    data       TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE time_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    task_id    TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+    start      INTEGER NOT NULL,
+    stop       INTEGER
+);
+-- How often something was done in an hour. Hours are counted since 1970.
+CREATE TABLE activity (
+    hour  INTEGER NOT NULL,
+    kind  TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (hour, kind)
+);
+CREATE TABLE workflows (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    is_on      INTEGER NOT NULL DEFAULT 1,
+    data       TEXT NOT NULL,
+    next_at    INTEGER,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+    started_at  INTEGER NOT NULL,
+    is_ok       INTEGER NOT NULL,
+    log         TEXT NOT NULL
+);
+CREATE INDEX runs_by_workflow ON runs(workflow_id);
+CREATE TABLE clips (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    at   INTEGER NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE TABLE widgets (
+    id       TEXT PRIMARY KEY,
+    name     TEXT NOT NULL,
+    look     TEXT NOT NULL,
+    sql      TEXT NOT NULL,
+    position INTEGER NOT NULL
+);
+CREATE TABLE folders (path TEXT PRIMARY KEY, scanned_at INTEGER);
+CREATE TABLE files (
+    id       INTEGER PRIMARY KEY,
+    folder   TEXT NOT NULL REFERENCES folders(path) ON DELETE CASCADE,
+    path     TEXT NOT NULL UNIQUE,
+    size     INTEGER NOT NULL,
+    changed  INTEGER NOT NULL
+);
+CREATE INDEX files_by_folder ON files(folder);
+-- Finds words in files without keeping a copy of the text.
+CREATE VIRTUAL TABLE file_words USING fts5(path, content, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2');
+CREATE TRIGGER files_gone AFTER DELETE ON files BEGIN DELETE FROM file_words WHERE rowid = old.id; END;
+-- Meaning of a note as numbers, made by an AI model.
+CREATE TABLE vectors (
+    note_id TEXT PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
+    model   TEXT NOT NULL,
+    edited  INTEGER NOT NULL,
+    data    BLOB NOT NULL
+);
+", "
+ALTER TABLE projects ADD COLUMN description TEXT NOT NULL DEFAULT '';
+-- The history of copied texts, the bookmark and the search by meaning are gone.
+DROP TABLE clips;
+DROP TABLE vectors;
+DELETE FROM settings WHERE key IN ('clipboard', 'clipToken', 'aiEmbedder', 'speechUrl');
+", "
+-- How to take back what was run in SQL. `item` tells which row it was.
+CREATE TABLE undo (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    run  INTEGER NOT NULL,
+    tbl  TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    item TEXT NOT NULL,
+    sql  TEXT NOT NULL
+);
+CREATE INDEX undo_by_run ON undo(run);
 "];
 
 /// The database, plus a folder with one subfolder of attached files per note.
 ///
 /// Methods take the current time as `now`, which keeps them testable.
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
     folder: PathBuf,
     files: PathBuf,
+    /// For the workflows.
+    pub(crate) happened: RefCell<Vec<Happened>>,
+    pub(crate) depth: Cell<u8>,
 }
 
 impl Store {
@@ -100,13 +253,20 @@ impl Store {
         if version > MIGRATIONS.len() {
             return fail("These notes were saved by a newer version of Task Manager.");
         }
+        if (1..MIGRATIONS.len()).contains(&version) {
+            // Older versions of the app cannot read what comes next, so there is a way back.
+            let copy = folder.join(format!("tasks-version-{version}.backup.db"));
+            if !copy.exists() {
+                conn.execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;
+            }
+        }
         for (index, sql) in MIGRATIONS.iter().enumerate().skip(version) {
             let tx = conn.transaction()?;
             tx.execute_batch(sql)?;
             tx.pragma_update(None, "user_version", index as i64 + 1)?;
             tx.commit()?;
         }
-        Ok(Self { conn, folder: folder.into(), files })
+        Ok(Self { conn, folder: folder.into(), files, happened: RefCell::default(), depth: Cell::new(0) })
     }
 
     // ---------------------------------------------------------------- notes
@@ -120,10 +280,14 @@ impl Store {
         if input.body.len() > MAX_BLOCKS {
             return fail(format!("A note can have up to {MAX_BLOCKS} blocks."));
         }
-        if input.body.iter().any(|b| b.text.chars().count() > MAX_BLOCK_TEXT) {
+        // A drawing is made of many numbers, so it may be longer.
+        if input.body.iter().any(|b| b.text.len() > if b.is_written() { MAX_BLOCK_TEXT * 4 } else { MAX_ART })
+            || input.body.iter().any(|b| b.is_written() && b.text.chars().count() > MAX_BLOCK_TEXT)
+        {
             return fail(format!("One block can have up to {MAX_BLOCK_TEXT} characters."));
         }
 
+        let before = self.load_notes("n.id = ?1", [&input.id])?.pop();
         let tx = self.conn.transaction()?;
         let group_id = match input.group_id.as_deref() {
             Some(gid) => tx
@@ -163,7 +327,33 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        self.note(&input.id)
+        let note = self.note(&input.id)?;
+        self.compare(before.as_ref(), &note, now)?;
+        Ok(note)
+    }
+
+    /// What saving a note changed, for the workflows and the activity.
+    fn compare(&self, before: Option<&Note>, note: &Note, now: Millis) -> Result<()> {
+        let id = Some(note.id.as_str());
+        let Some(before) = before else {
+            self.tell(What::NoteCreated, id);
+            return self.count("created", now);
+        };
+        let done = |note: &Note| note.body.iter().map(|block| block.checks().0).sum::<usize>();
+        for _ in done(before)..done(note) {
+            self.tell(What::TaskDone, id);
+            self.count("done", now)?;
+        }
+        if before.tag_ids != note.tag_ids {
+            for tag in self.tags()?.into_iter().filter(|tag| note.tag_ids.contains(&tag.id) && !before.tag_ids.contains(&tag.id)) {
+                self.tell(What::TagAdded(tag.name), id);
+            }
+        }
+        if before.title != note.title || before.body != note.body {
+            self.tell(What::NoteChanged, id);
+            self.count("edited", now)?;
+        }
+        Ok(())
     }
 
     pub fn note(&self, id: &str) -> Result<Note> {
@@ -190,8 +380,7 @@ impl Store {
                             && query.deadline_to.is_none_or(|to| d < to)
                     }))
                 && (keywords.is_empty()
-                    || note.title.to_lowercase().contains(&keywords)
-                    || note.body.iter().any(|block| block.text.to_lowercase().contains(&keywords)))
+                    || note.matches(&keywords))
         });
         notes.sort_by(|a, b| compare(a, b, query));
         Ok(notes)
@@ -209,12 +398,14 @@ impl Store {
 
     /// Checks or unchecks one task without opening the note.
     pub fn set_task_checked(&self, id: &str, index: usize, checked: bool, now: Millis) -> Result<()> {
-        let mut body = self.note(id)?.body;
-        match body.get_mut(index) {
+        let before = self.note(id)?;
+        let mut note = before.clone();
+        match note.body.get_mut(index) {
             Some(block) => block.checked = checked,
             None => return fail("This task no longer exists."),
         }
-        self.update_note("body = ?2, edited_at = ?3", params![id, serde_json::to_string(&body)?, now])
+        self.update_note("body = ?2, edited_at = ?3", params![id, serde_json::to_string(&note.body)?, now])?;
+        self.compare(Some(&before), &note, now)
     }
 
     pub fn move_to_trash(&self, id: &str, now: Millis) -> Result<()> {
@@ -240,14 +431,22 @@ impl Store {
         self.trash()?.iter().try_for_each(|note| self.delete_permanently(&note.id))
     }
 
-    fn update_note(&self, set: &str, values: impl rusqlite::Params) -> Result<()> {
+    /// The same change for several notes: all of them or, after an error, none.
+    pub fn each<T: AsRef<str>>(&mut self, ids: &[T], mut change: impl FnMut(&mut Self, &str) -> Result<()>) -> Result<()> {
+        self.conn.execute_batch("SAVEPOINT each")?;
+        let result = ids.iter().try_for_each(|id| change(self, id.as_ref()));
+        self.conn.execute_batch(if result.is_ok() { "RELEASE each" } else { "ROLLBACK TO each; RELEASE each" })?;
+        result
+    }
+
+    pub(crate) fn update_note(&self, set: &str, values: impl rusqlite::Params) -> Result<()> {
         match self.conn.execute(&format!("UPDATE notes SET {set} WHERE id = ?1"), values)? {
             0 => fail("This note no longer exists."),
             _ => Ok(()),
         }
     }
 
-    fn load_notes(&self, condition: &str, values: impl rusqlite::Params) -> Result<Vec<Note>> {
+    pub(crate) fn load_notes(&self, condition: &str, values: impl rusqlite::Params) -> Result<Vec<Note>> {
         let mut tags = self.grouped("SELECT note_id, tag_id FROM note_tags ORDER BY rowid", |row| row.get(1))?;
         let mut files = self.grouped("SELECT note_id, id, name, size FROM attachments ORDER BY rowid", |row| {
             Ok(Attachment { id: row.get(1)?, name: row.get(2)?, size: row.get(3)? })
@@ -364,11 +563,15 @@ impl Store {
 
     pub fn toggle_tag_note(&self, tag_id: &str, note_id: &str, active: bool) -> Result<()> {
         if active {
-            self.conn.execute(
+            let added = self.conn.execute(
                 "INSERT OR IGNORE INTO note_tags (note_id, tag_id)
                  SELECT n.id, t.id FROM notes n, tags t WHERE n.id = ?1 AND t.id = ?2",
                 [note_id, tag_id],
             )?;
+            if added > 0 {
+                let name = self.conn.query_row("SELECT name FROM tags WHERE id = ?1", [tag_id], |row| row.get(0))?;
+                self.tell(What::TagAdded(name), Some(note_id));
+            }
         } else {
             self.conn.execute("DELETE FROM note_tags WHERE note_id = ?1 AND tag_id = ?2", [note_id, tag_id])?;
         }
@@ -418,11 +621,9 @@ impl Store {
         notes.sort_by_key(|note| Reverse(note.edited_at));
         let mut previews: HashMap<String, Vec<String>> = HashMap::new();
         for note in notes {
-            let lines = previews.entry(note.group_id.unwrap_or_default()).or_default();
+            let lines = previews.entry(note.group_id.clone().unwrap_or_default()).or_default();
             if lines.len() < per_group {
-                let text = note.body.iter().flat_map(|block| block.text.lines()).find(|line| !line.trim().is_empty());
-                let line = if note.title.is_empty() { text.unwrap_or("Untitled").trim().into() } else { note.title };
-                lines.push(line);
+                lines.push(note.label());
             }
         }
         Ok(previews)
@@ -598,6 +799,9 @@ impl Store {
             }
         }
         tx.commit()?;
+        for due in created.iter().filter(|due| due.kind == NotificationKind::Reminder) {
+            self.tell(What::ReminderDue, due.note_id.as_deref());
+        }
         Ok(created)
     }
 
@@ -651,7 +855,7 @@ impl Store {
 }
 
 /// Ids also name folders, so they must not be able to point somewhere else.
-fn check_id(id: &str) -> Result<()> {
+pub(crate) fn check_id(id: &str) -> Result<()> {
     let is_valid = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
     if id.is_empty() || id.len() > 64 || !id.bytes().all(is_valid) {
         return fail("Invalid note id.");

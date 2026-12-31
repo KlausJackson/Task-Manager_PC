@@ -10,6 +10,17 @@ pub fn now() -> Millis {
     Local::now().timestamp_millis()
 }
 
+/// Date and time as they are written into notes.
+pub fn clock() -> (String, String) {
+    let now = Local::now();
+    (now.format("%Y-%m-%d").to_string(), now.format("%H:%M").to_string())
+}
+
+/// How far the clock on the wall is ahead of UTC.
+pub fn offset() -> Millis {
+    Local::now().offset().local_minus_utc() as Millis * 1000
+}
+
 pub fn local(ms: Millis) -> DateTime<Local> {
     Local.timestamp_millis_opt(ms).single().unwrap_or_default()
 }

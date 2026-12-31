@@ -9,12 +9,16 @@ winresource = "0.1"
 
 [dependencies]
 task-core = { path = "../core" }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 egui = { version = "0.34", default-features = false }
 egui-winit = { version = "0.34", default-features = false, features = ["accesskit", "clipboard"] }
 accesskit_winit = "0.32"
+lopdf = { version = "0.42", default-features = false }
 memmap2 = "0.9"
+notify = "8"
 serde_json = "1"
+png = "0.18"
 rfd = { version = "0.18", default-features = false }
 softbuffer = { version = "0.4", default-features = false }
 tauri-winrt-notification = "0.7"
@@ -23,9 +27,12 @@ uuid = { version = "1", features = ["v4"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 winreg = "0.55"
 
+# Reads the sound of audio and video files, and records.
+[dependencies.windows]
+version = "0.62"
+features = ["Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"]
+
 [dependencies.windows-sys]
 version = "0.61"
-features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"]
+features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_Power", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"]
 
-[dev-dependencies]
-png = "0.18"

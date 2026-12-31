@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Context, ViewportCommand, ViewportId};
 use softbuffer::{Rect as Damage, Surface};
-use task_core::Store;
+use task_core::{Picture, Store};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::application::ApplicationHandler;
@@ -21,8 +21,9 @@ use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
 use winit::window::{Theme, Window, WindowId};
 
 use crate::raster::Raster;
-use crate::ui::{now, Host, Request, View};
-use crate::{system, toast};
+use crate::engine::Engine;
+use crate::ui::{now, offset, Found, Host, Request, View};
+use crate::{api, net, speech, system, toast};
 
 /// In units that grow with the font size, so that everything has its place at any size.
 const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(660.0, 440.0);
@@ -49,8 +50,15 @@ pub enum Event {
     Quit,
     Picked { note: String, paths: Vec<PathBuf> },
     PickedThemes(Vec<PathBuf>),
+    /// A picture to draw on.
+    Pictured { note: String, result: Result<Picture, String>, was_hidden: bool },
     Copied { note: String, name: String, result: std::io::Result<PathBuf> },
     Accessibility(accesskit_winit::Event),
+    /// A slow step of a workflow is done.
+    JobDone(u64, net::Outcome),
+    File(PathBuf),
+    Api(api::Request, std::sync::mpsc::Sender<api::Answer>),
+    Found(Found),
 }
 
 impl From<accesskit_winit::Event> for Event {
@@ -65,9 +73,9 @@ pub struct Shell {
     show_at_start: bool,
     _tray: Option<TrayIcon>,
     open: Option<OpenWindow>,
-    /// Where the window was when it was closed.
-    place: Option<(PhysicalPosition<i32>, PhysicalSize<u32>, bool)>,
     check_at: Instant,
+    engine: Engine,
+    is_recording: bool,
 }
 
 struct OpenWindow {
@@ -86,12 +94,12 @@ struct OpenWindow {
 
 impl Shell {
     pub fn new(store: Store, proxy: EventLoopProxy<Event>, show_at_start: bool) -> Self {
-        Self { store, proxy, show_at_start, _tray: None, open: None, place: None, check_at: Instant::now() }
+        Self { store, proxy, show_at_start, _tray: None, open: None, check_at: Instant::now(), engine: Engine::default(), is_recording: false }
     }
 
     fn show(&mut self, event_loop: &ActiveEventLoop, request: Option<Request>) -> Result<(), Box<dyn std::error::Error>> {
         if self.open.is_none() {
-            self.open = Some(OpenWindow::new(event_loop, &self.proxy, &mut self.store, self.place)?);
+            self.open = Some(OpenWindow::new(event_loop, &self.proxy, &mut self.store)?);
         }
         if let Some(open) = &mut self.open {
             if let Some(request) = request {
@@ -111,16 +119,13 @@ impl Shell {
     /// Only the window goes away, because reminders need the app to keep running.
     fn close(&mut self, event_loop: &ActiveEventLoop) {
         self.save();
+        self.remember();
         let settings = self.store.settings().unwrap_or_default();
         if settings.get("closeToTray").is_some_and(|value| value == "false") {
             return event_loop.exit();
         }
-        if let Some(open) = self.open.take() {
-            let window = &open.window;
-            let is_maximized = window.is_maximized();
-            window.set_maximized(false);
-            self.place = window.outer_position().ok().map(|position| (position, window.inner_size(), is_maximized));
-        }
+        self.open = None;
+        self.work(); // what waited for the editor
         self.store.release_memory();
         system::release_memory();
         if !settings.contains_key("trayHintShown") {
@@ -133,6 +138,22 @@ impl Shell {
     fn save(&mut self) {
         if let Some(open) = &mut self.open {
             open.view.save(&mut self.store);
+        }
+    }
+
+    /// The next window opens at the same place and shows the same, even after a restart.
+    fn remember(&mut self) {
+        let Some(open) = &self.open else { return };
+        let _ = self.store.set_setting("session", &open.view.session());
+        let window = &open.window;
+        let is_maximized = window.is_maximized();
+        if window.is_minimized() != Some(true) {
+            window.set_maximized(false); // or its usual size would be unknown
+            if let Ok(position) = window.outer_position() {
+                let size = window.inner_size();
+                let place = format!("{} {} {} {} {}", position.x, position.y, size.width, size.height, u8::from(is_maximized));
+                let _ = self.store.set_setting("window", &place);
+            }
         }
     }
 
@@ -161,11 +182,46 @@ impl Shell {
                 open.draw_soon();
             }
         }
+        for happened in self.store.claim_flows(now(), offset()).unwrap_or_default() {
+            self.store.happen(happened);
+        }
+        self.work();
         self.plan_check();
     }
 
+    /// Lets the workflows do what there is to do.
+    fn work(&mut self) {
+        let open = self.open.as_ref().and_then(|open| open.view.open_id()).map(str::to_owned);
+        let has_changed = self.engine.work(&mut self.store, open.as_deref(), &self.proxy, now());
+        if has_changed {
+            self.refresh();
+        }
+    }
+
+    fn refresh(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.view.reload(&mut self.store);
+            open.draw_soon();
+        }
+        self.plan_check();
+    }
+
+    /// Settings or workflows may be different now.
+    fn arrange(&mut self) {
+        self.engine.arrange(&self.store, &self.proxy);
+        let is_recording = speech::recording().is_some();
+        if std::mem::replace(&mut self.is_recording, is_recording) != is_recording {
+            let title = system::title();
+            let _ = self._tray.as_ref().map(|tray| tray.set_tooltip(Some(if is_recording { format!("{title} is recording") } else { title.to_owned() })));
+        }
+        if let (Some(error), Some(open)) = (self.engine.take_error(), &mut self.open) {
+            open.view.tell(error);
+            open.draw_soon();
+        }
+    }
+
     fn plan_check(&mut self) {
-        let next = self.store.next_due().ok().flatten();
+        let next = [self.store.next_due().ok().flatten(), self.store.next_flow().ok().flatten()].into_iter().flatten().min();
         let wait = next.map_or(CHECK, |time| Duration::from_millis((time - now()).max(1000) as u64).min(CHECK));
         self.check_at = Instant::now() + wait;
     }
@@ -192,6 +248,8 @@ impl ApplicationHandler<Event> for Shell {
             return;
         }
         self._tray = create_tray(&self.proxy).ok();
+        self.arrange();
+        self.store.happen(task_core::Happened { what: task_core::What::Start, note: None, depth: 0 });
         // Without a tray icon there would be no way to open or quit the app.
         if self.show_at_start || self._tray.is_none() {
             if let Err(error) = self.show(event_loop, None) {
@@ -206,6 +264,8 @@ impl ApplicationHandler<Event> for Shell {
     fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
         if Instant::now() >= self.check_at {
             self.remind();
+        } else if self.engine.next().is_some_and(|at| at <= Instant::now()) {
+            self.work();
         }
     }
 
@@ -225,7 +285,45 @@ impl ApplicationHandler<Event> for Shell {
                     open.draw_soon();
                 }
             }
+            Event::Pictured { note, result, was_hidden } => {
+                if let Some(open) = &mut self.open {
+                    if was_hidden {
+                        open.window.set_minimized(false);
+                        open.window.focus_window();
+                    }
+                    open.view.add_picture(&note, result);
+                    open.draw_soon();
+                }
+            }
             Event::Copied { note, name, result } => self.attach(&note, &name, result),
+            Event::JobDone(id, result) => {
+                self.engine.done(id, result);
+                self.work();
+                self.refresh();
+            }
+            Event::File(path) => self.engine.file(path),
+            Event::Api(request, reply) => {
+                // What was just written must not be lost, and the open note has to show what is new.
+                if let Some(open) = &mut self.open {
+                    open.view.save(&mut self.store);
+                }
+                let (answer, has_changed) = api::answer(&mut self.store, &request, now());
+                let _ = reply.send(answer);
+                if has_changed {
+                    if let Some(open) = &mut self.open {
+                        open.view.follow_note(&mut self.store);
+                    }
+                    self.work();
+                    self.refresh();
+                }
+            }
+            Event::Found(found) => match &mut self.open {
+                Some(open) => {
+                    open.view.found(found, &mut self.store);
+                    open.draw_soon();
+                }
+                None => found.keep(&mut self.store),
+            },
             Event::Accessibility(event) => {
                 if let Some(open) = self.open.as_mut().filter(|open| open.window.id() == event.window_id) {
                     match event.window_event {
@@ -274,7 +372,9 @@ impl ApplicationHandler<Event> for Shell {
             }
             if open.draw_at.is_some_and(|at| at <= Instant::now()) {
                 if open.draw(&mut self.store, &self.proxy) {
-                    // Something was changed, which may have been a reminder.
+                    // Something was changed, which may have been a reminder or a workflow.
+                    self.arrange();
+                    self.work();
                     self.plan_check();
                     wake_at = self.check_at;
                 }
@@ -283,13 +383,17 @@ impl ApplicationHandler<Event> for Shell {
                 wake_at = [open.draw_at, open.repair_at].into_iter().flatten().fold(wake_at, Instant::min);
             }
         }
+        wake_at = self.engine.next().map_or(wake_at, |at| at.min(wake_at));
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.save();
+        self.remember();
         self.open = None;
         self._tray = None;
+        speech::stop(); // the file is complete then
+        net::stop_llama();
     }
 }
 
@@ -298,19 +402,15 @@ impl OpenWindow {
         event_loop: &ActiveEventLoop,
         proxy: &EventLoopProxy<Event>,
         store: &mut Store,
-        place: Option<(PhysicalPosition<i32>, PhysicalSize<u32>, bool)>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let icon = |size: u32| winit::window::Icon::from_resource(ICON, Some(PhysicalSize::new(size, size))).ok();
-        let mut attributes = Window::default_attributes()
-            .with_title("Task Manager")
+        let attributes = Window::default_attributes()
+            .with_title(system::title())
             .with_window_icon(icon(16))
             .with_taskbar_icon(icon(32))
-            .with_inner_size(first_size(event_loop))
             .with_visible(false);
-        if let Some((position, size, is_maximized)) = place {
-            attributes = attributes.with_position(position).with_inner_size(size).with_maximized(is_maximized);
-        }
         let window = Rc::new(event_loop.create_window(attributes)?);
+        place(&window, store.settings().ok().and_then(|settings| settings.get("window").cloned()));
 
         let ctx = Context::default();
         let scale = Some(window.scale_factor() as f32);
@@ -406,7 +506,17 @@ impl OpenWindow {
                     let _ = self.input.on_window_event(&self.window, &moved);
                     self.draw_soon();
                 }
+                Host::Work(work) => {
+                    let proxy = proxy.clone();
+                    std::thread::spawn(move || drop(proxy.send_event(Event::Found(work.run()))));
+                }
                 Host::CopyFiles { note, paths } => copy_files(store, proxy, &note, paths),
+                Host::Capture { note } => {
+                    // The window would be in the picture.
+                    self.window.set_minimized(true);
+                    make_picture(store, proxy, note, self.window.scale_factor(), true);
+                }
+                Host::PastePicture { note } => make_picture(store, proxy, note, self.window.scale_factor(), false),
                 Host::PickThemes => {
                     let dialog = rfd::FileDialog::new().set_title("Import themes").add_filter("Themes", &["json"]).set_parent(&self.window);
                     let proxy = proxy.clone();
@@ -430,12 +540,56 @@ impl OpenWindow {
     }
 }
 
-/// Large enough for three columns of cards, but never larger than the screen.
-fn first_size(event_loop: &ActiveEventLoop) -> LogicalSize<f64> {
-    let (width, height) = (1280.0, 820.0);
-    let Some(monitor) = event_loop.primary_monitor() else { return LogicalSize::new(width, height) };
-    let screen = monitor.size().to_logical::<f64>(monitor.scale_factor());
-    LogicalSize::new(width.min(screen.width * 0.92), height.min(screen.height * 0.86))
+/// Puts the window where it was, or into the middle of the screen, but always completely on it.
+fn place(window: &Window, saved: Option<String>) {
+    let saved: Vec<i32> = saved.unwrap_or_default().split(' ').filter_map(|number| number.parse().ok()).collect();
+    let (outer, inner) = (window.outer_size(), window.inner_size());
+    let frame = ((outer.width - inner.width) as i32, (outer.height - inner.height) as i32);
+    let (position, size, is_maximized) = match *saved.as_slice() {
+        [x, y, width, height, is_maximized] => {
+            let area = system::work_area([x, y, x + width, y + height]);
+            let place = fit(area, (width + frame.0, height + frame.1), Some((x, y)));
+            (place.0, place.1, is_maximized == 1)
+        }
+        _ => {
+            let at = window.outer_position().unwrap_or_default();
+            let scale = window.scale_factor();
+            // Large enough for three columns of cards.
+            let size = ((1280.0 * scale) as i32 + frame.0, (820.0 * scale) as i32 + frame.1);
+            let place = fit(system::work_area([at.x, at.y, at.x + 1, at.y + 1]), size, None);
+            (place.0, place.1, false)
+        }
+    };
+    window.set_outer_position(PhysicalPosition::new(position.0, position.1));
+    let _ = window.request_inner_size(PhysicalSize::new((size.0 - frame.0).max(1) as u32, (size.1 - frame.1).max(1) as u32));
+    window.set_maximized(is_maximized);
+}
+
+/// Position and size of a window inside of `area`. Without a wish it is in the middle.
+fn fit([left, top, right, bottom]: [i32; 4], size: (i32, i32), wish: Option<(i32, i32)>) -> ((i32, i32), (i32, i32)) {
+    let (width, height) = (right - left, bottom - top);
+    // The first window leaves a bit of space around it.
+    let part = if wish.is_some() { 100 } else { 94 };
+    let size = (size.0.min(width * part / 100), size.1.min(height * part / 100));
+    let (x, y) = wish.unwrap_or((left + (width - size.0) / 2, top + (height - size.1) / 2));
+    // Windows counts an invisible border of a few pixels, which may be outside.
+    let border = 8;
+    ((x.clamp(left - border, right - size.0 + border), y.clamp(top, bottom - size.1 + border)), size)
+}
+
+/// Waits for a picture on another thread and stores it with the note.
+fn make_picture(store: &Store, proxy: &EventLoopProxy<Event>, note: String, scale: f64, is_capture: bool) {
+    let path = store.new_attachment_path(&note, "Screenshot.png").map_err(|error| error.to_string());
+    let proxy = proxy.clone();
+    std::thread::spawn(move || {
+        let result = path.and_then(|path| {
+            let picture = if is_capture { system::capture()? } else { system::clipboard_picture()? };
+            system::write_png(&path, picture.width as u32, picture.height as u32, &picture.bytes).map_err(|error| error.to_string())?;
+            let file = format!("{note}/{}", path.file_name().unwrap_or_default().to_string_lossy());
+            Ok(Picture { file, width: (picture.width as f64 / scale) as f32, height: (picture.height as f64 / scale) as f32 })
+        });
+        let _ = proxy.send_event(Event::Pictured { note, result, was_hidden: is_capture });
+    });
 }
 
 /// Large files take a while, so another thread copies them.
@@ -491,10 +645,27 @@ fn create_tray(proxy: &EventLoopProxy<Event>) -> Result<TrayIcon, Box<dyn std::e
         }
     }));
     let tray = TrayIconBuilder::new()
-        .with_tooltip("Task Manager")
+        .with_tooltip(system::title())
         .with_icon(Icon::from_resource(ICON, None)?)
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()?;
     Ok(tray)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_is_always_on_the_screen() {
+        let screen = [0, 0, 1920, 1040];
+        // The first time in the middle, with space around it.
+        assert_eq!(fit(screen, (1616, 1064), None), ((152, 31), (1616, 977)));
+        // Too low and too large.
+        assert_eq!(fit(screen, (1600, 1100), Some((300, 200))), ((300, 8), (1600, 1040)));
+        // From a screen that is gone.
+        assert_eq!(fit(screen, (800, 600), Some((3000, -500))), ((1128, 0), (800, 600)));
+        assert_eq!(fit([-1280, 0, 0, 720], (800, 600), Some((-900, 50))), ((-900, 50), (800, 600)));
+    }
 }

@@ -6,7 +6,8 @@ use task_core::{Group, Note, Tag};
 use super::theme::{self, bold, colors, tag_color, text, TAG_COLORS};
 use super::time::ago;
 use super::widgets::*;
-use super::{matches, Action, Data, NewFor};
+use super::details::{self, Details};
+use super::{Action, Data, NewFor};
 
 /// A question before something that cannot be undone.
 #[derive(Clone, Debug)]
@@ -15,6 +16,8 @@ pub struct Confirm {
     pub text: String,
     pub button: &'static str,
     pub action: Action,
+    /// A milder answer than `action`.
+    pub other: Option<(&'static str, Action)>,
 }
 
 impl Confirm {
@@ -24,6 +27,7 @@ impl Confirm {
             text: "The notes inside will not be deleted.".into(),
             button: "Delete",
             action: Action::DeleteGroup(group.id.clone()),
+            other: None,
         }
     }
 }
@@ -33,6 +37,7 @@ pub enum Dialog {
     Confirm { confirm: Confirm, below: Option<Box<Dialog>> },
     Tag(TagForm),
     Group(GroupForm),
+    Details(Details),
 }
 
 pub struct TagForm {
@@ -61,19 +66,19 @@ pub struct GroupForm {
     pub name: String,
     pub tag_ids: Vec<String>,
     pub error: String,
-    /// Goes into the new group.
-    pub note: Option<String>,
+    /// They go into the new group.
+    pub notes: Vec<String>,
     /// The name gets the keyboard in the next frame.
     pub focus: bool,
 }
 
 impl GroupForm {
-    pub fn new(group: Option<Group>, note: Option<String>, tag: Option<String>) -> Self {
+    pub fn new(group: Option<Group>, notes: Vec<String>, tag: Option<String>) -> Self {
         let (id, name, tag_ids) = match group {
             Some(group) => (Some(group.id), group.name, group.tag_ids),
             None => (None, String::new(), tag.into_iter().collect()),
         };
-        Self { id, name, tag_ids, error: String::new(), note, focus: true }
+        Self { id, name, tag_ids, error: String::new(), notes, focus: true }
     }
 }
 
@@ -82,6 +87,7 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, data: &Data, actions: &mut Vec<A
         Dialog::Confirm { .. } => "confirm",
         Dialog::Tag(_) => "tag",
         Dialog::Group(_) => "group",
+        Dialog::Details(_) => "details",
     };
     let before = actions.len();
     let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(24).corner_radius(theme::of(ctx.global_style().visuals.dark_mode).round(14));
@@ -93,6 +99,13 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, data: &Data, actions: &mut Vec<A
             Dialog::Confirm { confirm, .. } => show_confirm(ui, confirm, actions),
             Dialog::Tag(form) => show_tag(ui, form, actions),
             Dialog::Group(form) => show_group(ui, form, data, actions),
+            Dialog::Details(found) => {
+                let height = (ui.ctx().content_rect().height() - 140.0).max(200.0);
+                ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                    ui.set_max_width(ui.available_width() - 12.0);
+                    details::show(ui, found, data, actions);
+                });
+            }
         }
     });
     if response.should_close() && actions.len() == before {
@@ -111,6 +124,12 @@ fn show_confirm(ui: &mut Ui, confirm: &Confirm, actions: &mut Vec<Action>) {
         if button(ui, Kind::Danger, None, confirm.button).clicked() {
             actions.push(Action::CloseDialog);
             actions.push(confirm.action.clone());
+        }
+        if let Some((label, action)) = &confirm.other {
+            if button(ui, Kind::Plain, None, label).clicked() {
+                actions.push(Action::CloseDialog);
+                actions.push(action.clone());
+            }
         }
         if button(ui, Kind::Plain, None, "Cancel").clicked() {
             actions.push(Action::CloseDialog);
@@ -175,6 +194,7 @@ fn show_tag(ui: &mut Ui, form: &mut TagForm, actions: &mut Vec<Action>) {
         text: "It is taken off all notes and groups. They stay.".into(),
         button: "Delete",
         action: Action::DeleteTag(form.id.clone().unwrap_or_default()),
+        other: None,
     }));
     finish(ui, &form.error, form.id.is_some(), submit, Action::SaveTag, delete, actions);
 }
@@ -195,7 +215,7 @@ fn tagged_notes(ui: &mut Ui, form: &mut TagForm, tag: &str, actions: &mut Vec<Ac
     list_frame(ui).show(ui, |ui| {
         ScrollArea::vertical().max_height(216.0).min_scrolled_height(216.0).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let mut found = form.notes.iter_mut().filter(|note| matches(note, &keywords)).take(30).peekable();
+            let mut found = form.notes.iter_mut().filter(|note| note.matches(&keywords)).take(30).peekable();
             if found.peek().is_none() {
                 ui.add_space(10.0);
                 ui.vertical_centered(|ui| ui.label(RichText::new("No matching notes.").color(c.muted)));

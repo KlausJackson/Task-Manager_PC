@@ -35,11 +35,13 @@ impl Area {
     }
 }
 
-/// Text is the only thing with a texture here, and glyphs are white: opacity is all there is to keep.
 struct Texture {
     width: usize,
     height: usize,
+    /// Glyphs are white, so their opacity is all there is to keep.
     alpha: Vec<u8>,
+    /// Only for pictures, which have no `alpha`.
+    colors: Vec<u32>,
 }
 
 /// What is behind everything.
@@ -96,7 +98,9 @@ impl Raster {
 
         let mut tiles = vec![mix(backdrop.id, u64::from(pack(backdrop.color)) | 1 << 40); (columns * rows) as usize];
         for (mesh, clip) in meshes(frame, scale, screen) {
-            let seed = [clip.x0, clip.y0, clip.x1, clip.y1].iter().fold(0, |hash, v| mix(hash, *v as u64));
+            // Letters are found by their place in the texture, but every picture is one of its own.
+            let texture = if let TextureId::Managed(id) = mesh.texture_id { id } else { 0 };
+            let seed = [clip.x0, clip.y0, clip.x1, clip.y1].iter().fold(texture, |hash, v| mix(hash, *v as u64));
             for corners in mesh.indices.chunks_exact(3) {
                 let corners = [0, 1, 2].map(|i| &mesh.vertices[corners[i] as usize]);
                 let bounds = bounds(corners, scale).and(clip);
@@ -140,6 +144,12 @@ impl Raster {
     fn set_texture(&mut self, id: TextureId, delta: &ImageDelta) {
         let ImageData::Color(image) = &delta.image;
         let [width, height] = image.size;
+        if id != TextureId::default() {
+            // Pictures are only ever set as a whole, under a number that is not used again.
+            let colors = image.pixels.iter().map(|pixel| pack(*pixel)).collect();
+            self.textures.insert(id, Texture { width, height, alpha: Vec::new(), colors });
+            return;
+        }
         let alpha = image.pixels.iter().map(|pixel| pixel.a());
         match (delta.pos, self.textures.get_mut(&id)) {
             (Some([left, top]), Some(texture)) => {
@@ -150,7 +160,7 @@ impl Raster {
                 }
             }
             _ => {
-                self.textures.insert(id, Texture { width, height, alpha: alpha.collect() });
+                self.textures.insert(id, Texture { width, height, alpha: alpha.collect(), colors: Vec::new() });
                 self.invalidate(); // glyphs may have moved to other places
             }
         }
@@ -281,8 +291,8 @@ impl Canvas<'_> {
     fn mesh(&mut self, mesh: &Mesh, texture: Option<&Texture>, scale: f32) {
         let mut rest = mesh.indices.as_slice();
         while rest.len() >= 3 {
-            if let Some([min, max]) = quad(mesh, rest) {
-                self.quad(min, max, texture, scale);
+            if let Some(([min, max], slant)) = quad(mesh, rest) {
+                self.quad(min, max, slant * scale, texture, scale);
                 rest = &rest[6..];
             } else {
                 self.triangle([0, 1, 2].map(|i| &mesh.vertices[rest[i] as usize]), scale);
@@ -291,16 +301,21 @@ impl Canvas<'_> {
         }
     }
 
-    /// A glyph or a plain rectangle.
-    fn quad(&mut self, min: &Vertex, max: &Vertex, texture: Option<&Texture>, scale: f32) {
-        let (from, to) = (min.pos * scale, max.pos * scale);
+    /// A glyph or a plain rectangle. In a slanted one the lower edge is `slant` farther to the right.
+    fn quad(&mut self, min: &Vertex, max: &Vertex, slant: f32, texture: Option<&Texture>, scale: f32) {
+        let (from, to) = (min.pos * scale, max.pos * scale - egui::vec2(slant, 0.0));
         let full = Area { x0: edge(from.x), y0: edge(from.y), x1: edge(to.x), y1: edge(to.y) };
         let color = pack(min.color);
         if min.uv == max.uv {
             return self.fill(full, color);
         }
-        let area = full.and(self.area);
+        let left = Area { x0: edge(from.x + slant.min(0.0)), x1: edge(to.x + slant.max(0.0)), ..full };
+        let area = left.and(self.area);
         let Some(texture) = texture.filter(|_| !area.is_empty()) else { return };
+
+        if !texture.colors.is_empty() {
+            return self.picture(texture, from, to, area);
+        }
 
         let step_u = (max.uv.x - min.uv.x) * texture.width as f32 / (to.x - from.x);
         let step_v = (max.uv.y - min.uv.y) * texture.height as f32 / (to.y - from.y);
@@ -309,12 +324,45 @@ impl Canvas<'_> {
             let v = min.uv.y * texture.height as f32 + (y as f32 + 0.5 - from.y) * step_v;
             let line = (v as usize).min(texture.height - 1) * texture.width;
             let line = &texture.alpha[line..line + texture.width];
-            for (i, pixel) in self.row(y, area.x0, area.x1).iter_mut().enumerate() {
+            let shift = if slant == 0.0 { 0.0 } else { slant * (y as f32 + 0.5 - from.y) / (to.y - from.y) };
+            let start_u = start_u - shift * step_u;
+            let (x0, x1) = (area.x0.max(edge(from.x + shift)), area.x1.min(edge(to.x + shift)));
+            if x0 >= x1 {
+                continue;
+            }
+            let start_u = start_u + (x0 - area.x0) as f32 * step_u;
+            for (i, pixel) in self.row(y, x0, x1).iter_mut().enumerate() {
                 match line[((start_u + i as f32 * step_u) as usize).min(line.len() - 1)] {
                     0 => {}
                     255 => blend(pixel, color),
                     alpha => blend(pixel, dim(color, u32::from(alpha))),
                 }
+            }
+        }
+    }
+
+    /// All of a picture. Made smaller, a pixel is the average of all it covers, or thin lines would vanish.
+    fn picture(&mut self, texture: &Texture, from: egui::Pos2, to: egui::Pos2, area: Area) {
+        let part = |start: f32, size: f32, count: usize, pixel: i32| {
+            let step = count as f32 / size;
+            let first = ((pixel as f32 - start) * step).max(0.0) as usize;
+            let first = first.min(count - 1);
+            // More than this for one pixel is not visible, but slow.
+            let end = (((pixel + 1) as f32 - start) * step).ceil() as usize;
+            (first, end.clamp(first + 1, count.max(first + 1)), ((end.saturating_sub(first)) / 6).max(1))
+        };
+        let columns: Vec<_> = (area.x0..area.x1).map(|x| part(from.x, to.x - from.x, texture.width, x)).collect();
+        for y in area.y0..area.y1 {
+            let (top, bottom, step_y) = part(from.y, to.y - from.y, texture.height, y);
+            for (pixel, (left, right, step_x)) in self.row(y, area.x0, area.x1).iter_mut().zip(&columns) {
+                let (mut sum, mut count) = ([0_u32; 4], 0);
+                for line in (top..bottom).step_by(step_y) {
+                    for color in texture.colors[line * texture.width + left..line * texture.width + right].iter().step_by(*step_x) {
+                        color.to_be_bytes().iter().zip(&mut sum).for_each(|(channel, sum)| *sum += u32::from(*channel));
+                        count += 1;
+                    }
+                }
+                blend(pixel, u32::from_be_bytes(sum.map(|sum| (sum / count) as u8)));
             }
         }
     }
@@ -375,17 +423,20 @@ impl Canvas<'_> {
     }
 }
 
-/// Recognizes the two triangles of an upright rectangle in one color, the way egui builds them.
-fn quad<'a>(mesh: &'a Mesh, indices: &[u32]) -> Option<[&'a Vertex; 2]> {
+/// Recognizes the two triangles of a rectangle in one color, the way egui builds them. Slanted letters
+/// come with how far their lower edge is to the right.
+fn quad<'a>(mesh: &'a Mesh, indices: &[u32]) -> Option<([&'a Vertex; 2], f32)> {
     let first = *indices.first()?;
     if indices.len() < 6 || indices[1..6] != [first + 1, first + 2, first + 2, first + 1, first + 3] {
         return None;
     }
     let [a, b, c, d] = mesh.vertices.get(first as usize..first as usize + 4)? else { return None };
-    let is_upright = a.pos.x == c.pos.x && b.pos.x == d.pos.x && a.pos.y == b.pos.y && c.pos.y == d.pos.y;
-    let is_ordered = a.pos.x < d.pos.x && a.pos.y < d.pos.y;
+    let slant = c.pos.x - a.pos.x;
+    let is_slanted = slant != 0.0 && a.uv != d.uv && (d.pos.x - b.pos.x - slant).abs() < 0.01;
+    let is_upright = a.pos.y == b.pos.y && c.pos.y == d.pos.y && (is_slanted || slant == 0.0 && b.pos.x == d.pos.x);
+    let is_ordered = a.pos.x < b.pos.x && a.pos.y < d.pos.y;
     let is_plain = a.color == b.color && a.color == c.color && a.color == d.color;
-    (is_upright && is_ordered && is_plain).then_some([a, d])
+    (is_upright && is_ordered && is_plain).then_some(([a, d], slant))
 }
 
 #[cfg(test)]
@@ -414,6 +465,23 @@ mod tests {
         assert!(draw(vec![still.clone()]).is_empty());
         let changed = draw(vec![still, rect(10.0, 10.0, 5.0, 5.0, 0, Color32::RED)]);
         assert_eq!(changed, [Area { x0: 0, y0: 0, x1: 64, y1: 64 }]);
+    }
+
+    #[test]
+    fn pictures_are_averaged_when_they_shrink() {
+        let ctx = egui::Context::default();
+        // Black and white columns, half as large as they are.
+        let image = egui::ColorImage::new([64, 64], (0..64 * 64).map(|i| if i % 2 == 0 { Color32::BLACK } else { Color32::WHITE }).collect());
+        let mut delta = TexturesDelta::default();
+        let id = TextureId::Managed(7);
+        delta.set.push((id, ImageDelta::full(image, Default::default())));
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let place = Rect::from_min_size(pos2(10.0, 10.0), egui::vec2(32.0, 32.0));
+        let shape = Shape::image(id, place, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        let shapes = ctx.tessellate(vec![egui::epaint::ClippedShape { clip_rect: Rect::EVERYTHING, shape }], 1.0);
+        let (mut raster, mut pixels) = (Raster::default(), vec![0; 256 * 256]);
+        raster.draw(&mut pixels, (256, 256), &shapes, &delta, 1.0, Color32::RED.into());
+        assert_eq!((pixels[20 * 256 + 20], pixels[20 * 256 + 41], pixels[20 * 256 + 42]), (0xff7f_7f7f, 0xff7f_7f7f, 0xffff_0000));
     }
 
     #[test]
